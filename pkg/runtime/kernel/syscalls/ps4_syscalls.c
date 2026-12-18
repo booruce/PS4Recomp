@@ -347,6 +347,7 @@ void shim_read(GuestContext *ctx) {
   ssize_t ret;
   PS4_HITCH_TIMED(PS4_HITCH_IO,
                   ret = ps4_vfs_read(fd, ctx->mem_base + buf_addr, count));
+  ps4_vfs_note_read("read", fd, count, ret, -1);
   if (ret < 0) {
     set_guest_errno(ctx, errno);
   }
@@ -399,6 +400,11 @@ void shim_readv(GuestContext *ctx) {
   }
 
   ssize_t ret = vfs_readv_common(fd, host_iov, iovcnt, -1);
+  {
+    size_t want = 0;
+    for (int i = 0; i < iovcnt; i++) want += host_iov[i].iov_len;
+    ps4_vfs_note_read("readv", fd, want, ret, -1);
+  }
   if (ret < 0) {
     set_guest_errno(ctx, errno);
   }
@@ -419,6 +425,7 @@ void shim_sceKernelRead(GuestContext *ctx) {
   ssize_t ret;
   PS4_HITCH_TIMED(PS4_HITCH_IO,
                   ret = ps4_vfs_read(fd, ctx->mem_base + buf_addr, count));
+  ps4_vfs_note_read("sceKernelRead", fd, count, ret, -1);
   if (ret < 0) {
     int err = errno;
     set_guest_errno(ctx, err);
@@ -451,6 +458,11 @@ void shim_sceKernelReadv(GuestContext *ctx) {
   }
 
   ssize_t ret = vfs_readv_common(fd, host_iov, iovcnt, -1);
+  {
+    size_t want = 0;
+    for (int i = 0; i < iovcnt; i++) want += host_iov[i].iov_len;
+    ps4_vfs_note_read("readv", fd, want, ret, -1);
+  }
   if (ret < 0) {
     int err = errno;
     set_guest_errno(ctx, err);
@@ -472,6 +484,7 @@ void shim_sceKernelPread(GuestContext *ctx) {
   PS4_HITCH_TIMED(
       PS4_HITCH_IO,
       ret = ps4_vfs_pread(fd, ctx->mem_base + buf_addr, nbytes, offset));
+  ps4_vfs_note_read("pread", fd, nbytes, ret, offset);
   if (ret < 0) {
     int err = errno;
     set_guest_errno(ctx, err);
@@ -506,6 +519,11 @@ void shim_sceKernelPreadv(GuestContext *ctx) {
 
   ssize_t ret;
   PS4_HITCH_TIMED(PS4_HITCH_IO, ret = vfs_readv_common(fd, host_iov, iovcnt, offset));
+  {
+    size_t want = 0;
+    for (int i = 0; i < iovcnt; i++) want += host_iov[i].iov_len;
+    ps4_vfs_note_read("preadv", fd, want, ret, offset);
+  }
   if (ret < 0) {
     int err = errno;
     set_guest_errno(ctx, err);
@@ -1544,6 +1562,7 @@ void shim_syscall(GuestContext *ctx) {
     size_t count = (size_t)ctx->rcx;
     ssize_t ret;
     PS4_HITCH_TIMED(PS4_HITCH_IO, ret = read(fd, ctx->mem_base + buf, count));
+    ps4_vfs_note_read("sys_read", fd, count, ret, -1);
     if (ret < 0)
       set_guest_errno(ctx, errno);
     ctx->rax = (uint64_t)ret;

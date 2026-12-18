@@ -56,6 +56,8 @@
 #include <unistd.h>
 
 #include <set>
+#include <signal.h>
+#include <dlfcn.h>
 
 #include "gcn_recompiler.h"
 #include "ps4_gnm_draw.h"
@@ -95,6 +97,7 @@ extern "C" void ps4_sync_print_stats(int frames);
 // bit 2 = trace the work of the next present ([gnm-trace] lines).
 extern "C" volatile int g_ps4_gnm_dump_request;
 volatile int g_ps4_gnm_dump_request;
+extern "C" volatile int g_ps4_screenshot_request __attribute__((weak));
 
 extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
 extern "C" int32_t sceKernelIsNeoMode(void);
@@ -914,6 +917,16 @@ struct State {
     std::unordered_map<uint64_t, id<MTLSamplerState>> samplers;
     std::unordered_map<uint64_t, GuestWin> guest_bufs; // key: window base | windows << 48
     std::unordered_map<uint64_t, MetaState> meta; // cmask / htile address -> state
+    // Fills of this frame and the one before whose memory is no known metadata, in order: a surface
+    // at a new address is cleared by a fill of its CMASK/HTILE before the first draw that names it
+    // (RegisterMeta)
+    struct MetaFill {
+        uint64_t base, size;
+        uint64_t seq, present;
+        uint32_t value;
+        bool value_known;
+    };
+    std::vector<MetaFill> meta_fills;
     // CMASK of fast-clear color targets drawn into since that CMASK was last written by the guest
     // (address -> bytes). Metal draws do not update CMASK in guest memory as the CB does on the
     // console; a dispatch that reads it (NHL 24 builds its UI coverage mask from the UI target's
@@ -2234,6 +2247,8 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
     return true;
 }
 
+bool g_trace_stage = false; // encoder thread: trace the stage being bound (debug)
+void BurstOnLetters();
 bool ShouldTrace();
 void BuildFlat(const struct Shader* s, const uint32_t ud[16], std::vector<uint32_t>* flat,
                std::vector<std::array<uint64_t, 2>>* reads);
@@ -2541,6 +2556,8 @@ void GmWaitForCommitted() {
 // The GPU made no progress within S.gpu_timeout_ms (WaitAll, EnsureCmd): rendering stops, fences
 // keep being signalled. `what` names what did not complete; `hung`: the work log of the stuck
 // command buffer, printed in full.
+void ReportIndirect(const char* why);
+
 void GiveUpGpu(const char* what, const WorkLog* hung = nullptr) {
     fprintf(stderr, "[gnm-draw] GPU watchdog: %s did not complete in %.0f ms; disabling GPU rendering (fences keep "
                     "being signaled)\n", what, S.gpu_timeout_ms);
@@ -2550,6 +2567,7 @@ void GiveUpGpu(const char* what, const WorkLog* hung = nullptr) {
     ps4_metal_screen_release_held();
     GmLogState();
     if (hung) hung->Print("hung work", WorkLog::kAll);
+    ReportIndirect("GPU watchdog");
     GmReleaseAll();
 }
 
@@ -3501,13 +3519,28 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
             msl_str.replace(at, pos.size(), "[[position, invariant]]");
     }
     // a guest loop that never ends would hang the GPU (ps4_gnm_loop_budget.h)
-    static const uint32_t budget = [] {
-        const char* e = getenv("PS4_GNM_LOOP_BUDGET");
-        return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
-    }();
+    static const char* fixed_budget = getenv("PS4_GNM_LOOP_BUDGET");
+    static const uint32_t budget = fixed_budget ? (uint32_t)strtoul(fixed_budget, nullptr, 0) : ps4gnm::kShaderLoopBudget;
     bool log = false;
     if (@available(macOS 15.0, *)) log = true;
-    return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
+    // vertex stages keep the fixed budget: their vertex buffers may reach kLoopBudgetSlot
+    const bool per_draw = !fixed_budget && !invariant_pos;
+    const uint64_t id = Fnv(msl_str.data(), msl_str.size());
+    // debug: PS4_GNM_MSL_OVERRIDE=<dir> compiles <dir>/<id>.metal instead, if it exists (<id> as in
+    // the loop budget messages: the hash of the MSL before the budget is added)
+    if (static const char* ovr = getenv("PS4_GNM_MSL_OVERRIDE"); ovr) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%016llx.metal", ovr, (unsigned long long)id);
+        if (FILE* f = fopen(path, "rb")) {
+            std::string text;
+            char chunk[65536];
+            for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) text.append(chunk, n);
+            fclose(f);
+            fprintf(stderr, "[gnm-draw] MSL override %s\n", path);
+            return text;
+        }
+    }
+    return ps4gnm::AddLoopBudget(msl_str, budget, log, id, per_draw);
 }
 
 std::string FinalMsl(const gcn_shader* sh, uint32_t hw) {
@@ -4425,7 +4458,12 @@ const ImageDesc* StageImage(const Shader* s, const std::vector<uint32_t>& flat, 
 struct BindCtx {
     const RegSnap* regs;
     uint32_t num_workgroups = 1; // compute: for the LDS-spill buffer
+    uint32_t loop_budget = ps4gnm::kShaderLoopBudget; // fragment and compute stages
 };
+
+uint32_t PixelLoopBudget(const MTLScissorRect& sc) {
+    return ps4gnm::LoopBudgetFor((uint64_t)sc.width * sc.height);
+}
 
 bool IsBufferFill(const Shader* s, const std::vector<uint32_t>& flat) {
     return ps4gnm::IsBufferFill(s->bufs, !s->imgs.empty(), s->info.has_bitwise_xor,
@@ -4437,6 +4475,28 @@ bool IsBufferFill(const Shader* s, const std::vector<uint32_t>& flat) {
                                         gcn_decode_buffer(v, &bd);
                                     return bd.size_bytes;
                                 });
+}
+
+// The value a fill dispatch (IsBufferFill) stores: the first dword of its one constant input of 16
+// bytes or less.
+bool FillValueOf(const Shader* s, const std::vector<uint32_t>& flat, uint32_t* value) {
+    uint32_t inputs = 0;
+    for (uint32_t i = 0; i < s->bufs.size(); ++i) {
+        if (s->bufs[i].type != GCN_BUFFER_GUEST || s->bufs[i].is_written) continue;
+        uint32_t v[4];
+        gcn_buffer_desc bd{};
+        if (++inputs > 1 || !gcn_shader_fetch_buffer_sharp(s->sh, i, flat.data(), s->code_addr, v)) return false;
+        gcn_decode_buffer(v, &bd);
+        if (bd.size_bytes < 4 || bd.size_bytes > 16 || !ReadGuest(S.ctx, bd.base_address, value, 4)) return false;
+    }
+    return inputs == 1;
+}
+
+void NoteMetaFill(uint64_t base, uint64_t size, uint32_t value, bool value_known) {
+    auto& f = S.meta_fills;
+    if (!f.empty() && f.front().present + 1 < S.present_idx)
+        f.erase(f.begin(), std::find_if(f.begin(), f.end(), [](const State::MetaFill& m) { return m.present + 1 >= S.present_idx; }));
+    if (f.size() < 4096) f.push_back({base, size, S.committed_seq + 1, S.present_idx, value, value_known});
 }
 
 // Returns false if the draw/dispatch must be skipped.
@@ -5855,9 +5915,91 @@ id<MTLBuffer> GmDrawSlot() {
     return slot.buf;
 }
 
+// debug: PS4_GNM_WATCH_CPU_WRITES=<shader address>:<buffer index> makes that buffer's pages read-only
+// for the CPU whenever the shader binds it, and logs the CPU code that writes them (up to 8 writes)
+static std::atomic<uint8_t*> g_cpuw_lo{nullptr}, g_cpuw_hi{nullptr};
+static uint8_t* g_cpuw_buf_lo = nullptr;
+static uint8_t* g_cpuw_buf_hi = nullptr;
+static std::atomic<int> g_cpuw_hits{0};
+static struct sigaction g_cpuw_old_segv, g_cpuw_old_bus;
+static void CpuWriteWatchHandler(int sig, siginfo_t* si, void* uc) {
+    uint8_t* a = (uint8_t*)si->si_addr;
+    uint8_t* lo = g_cpuw_lo.load();
+    uint8_t* hi = g_cpuw_hi.load();
+    if (lo && a >= lo && a < hi) {
+        const arm_thread_state64_t* st = &((ucontext_t*)uc)->uc_mcontext->__ss;
+        Dl_info pc{}, lr{};
+        dladdr((void*)st->__pc, &pc);
+        dladdr((void*)st->__lr, &lr);
+        const bool in_buf = a >= g_cpuw_buf_lo && a < g_cpuw_buf_hi;
+        fprintf(stderr, "[cpu-watch] write to guest 0x%llx (%s, +0x%llx) by pc %s+0x%llx lr %s+0x%llx\n",
+                (unsigned long long)(a - S.ctx->mem_base), in_buf ? "in the buffer" : "same page",
+                (unsigned long long)(a - g_cpuw_buf_lo), pc.dli_sname ? pc.dli_sname : "?",
+                (unsigned long long)(st->__pc - (uint64_t)(uintptr_t)pc.dli_saddr), lr.dli_sname ? lr.dli_sname : "?",
+                (unsigned long long)(st->__lr - (uint64_t)(uintptr_t)lr.dli_saddr));
+        if (GuestContext* gc = g_current_ctx) { // the guest call that writes (memcpy shims: rdi, rsi, rdx)
+            uint64_t ret[4] = {};
+            if (gc->rsp && gc->rsp + sizeof(ret) <= S.ctx->mem_size) memcpy(ret, S.ctx->mem_base + gc->rsp, sizeof(ret));
+            fprintf(stderr, "[cpu-watch]   guest rdi 0x%llx rsi 0x%llx rdx 0x%llx rcx 0x%llx r8 0x%llx; stack 0x%llx 0x%llx 0x%llx 0x%llx\n",
+                    (unsigned long long)gc->rdi, (unsigned long long)gc->rsi, (unsigned long long)gc->rdx,
+                    (unsigned long long)gc->rcx, (unsigned long long)gc->r8, (unsigned long long)ret[0],
+                    (unsigned long long)ret[1], (unsigned long long)ret[2], (unsigned long long)ret[3]);
+        }
+        mprotect(lo, hi - lo, PROT_READ | PROT_WRITE);
+        g_cpuw_lo = nullptr;
+        g_cpuw_hits++;
+        return;
+    }
+    const struct sigaction& o = sig == SIGBUS ? g_cpuw_old_bus : g_cpuw_old_segv;
+    if (o.sa_flags & SA_SIGINFO) o.sa_sigaction(sig, si, uc);
+    else if (o.sa_handler != SIG_DFL && o.sa_handler != SIG_IGN) o.sa_handler(sig);
+    else { signal(sig, SIG_DFL); raise(sig); }
+}
+static void CpuWriteWatchArm(uint64_t guest, uint64_t size) {
+    static bool installed = false;
+    if (!installed) {
+        installed = true;
+        struct sigaction sa = {};
+        sa.sa_flags = SA_SIGINFO;
+        sa.sa_sigaction = CpuWriteWatchHandler;
+        sigaction(SIGSEGV, &sa, &g_cpuw_old_segv);
+        sigaction(SIGBUS, &sa, &g_cpuw_old_bus);
+    }
+    static const int max_hits = getenv("PS4_GNM_WATCH_CPU_RANGE") ? 40 : 8;
+    if (g_cpuw_lo.load() || g_cpuw_hits.load() >= max_hits) return;
+    const uintptr_t page = 16384;
+    uint8_t* lo = (uint8_t*)((uintptr_t)(S.ctx->mem_base + guest) & ~(page - 1));
+    uint8_t* hi = (uint8_t*)(((uintptr_t)(S.ctx->mem_base + guest + size) + page - 1) & ~(page - 1));
+    g_cpuw_buf_lo = S.ctx->mem_base + guest;
+    g_cpuw_buf_hi = S.ctx->mem_base + guest + size;
+    g_cpuw_hi = hi;
+    g_cpuw_lo = lo;
+    if (mprotect(lo, hi - lo, PROT_READ) != 0) g_cpuw_lo = nullptr;
+}
+
 bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_t>& flat, Binder& b,
                const BindCtx& bc, const gcn_push_data& push, std::string* why) {
     (void)ud;
+    // debug: PS4_GNM_DIAG_LETTERS=1 traces every dispatch storing to a 256x256 R8 image (glyph sheets)
+    struct TraceScope {
+        bool on = false;
+        ~TraceScope() { if (on) g_trace_stage = false; }
+    } trace_scope;
+    if (static const bool letters = getenv("PS4_GNM_DIAG_LETTERS") != nullptr || getenv("PS4_GNM_BURST_ON_LETTERS") != nullptr;
+        letters && b.stage == Stage::Compute) {
+        ImageDesc sc;
+        for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+            if (!s->imgs[i].is_storage) continue;
+            const ImageDesc* d = StageImage(s, flat, i, &sc);
+            if (d && d->valid && d->width == 256 && d->height == 256 && d->pixel.mtl_format == MTLPixelFormatR8Unorm && !trace_scope.on) {
+                trace_scope.on = g_trace_stage = getenv("PS4_GNM_DIAG_LETTERS") != nullptr;
+                BurstOnLetters();
+                fprintf(stderr, "[gnm-letters] present %llu submit %llu CS 0x%llx groups %u raw %d\n",
+                        (unsigned long long)S.present_idx, (unsigned long long)S.submit_idx, (unsigned long long)s->code_addr,
+                        bc.num_workgroups, b.raw != nil);
+            }
+        }
+    }
     static const bool dumpflat = getenv("PS4_GNM_TRACE_BUFS") != nullptr;
     if (ShouldTrace()) {
         if (dumpflat) {
@@ -5928,12 +6070,46 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 break;
             }
             if (cap::g_pass) cap::NoteBuffer(b.stage, i, v, base, bound_bytes, bd.stride, bb.is_written);
+            if (static const char* cw = getenv("PS4_GNM_WATCH_CPU_WRITES"); cw) {
+                static char* colon = nullptr;
+                static const uint64_t cw_ps = strtoull(cw, &colon, 0);
+                static const uint32_t cw_buf = colon && *colon == ':' ? (uint32_t)strtoul(colon + 1, nullptr, 0) : 0;
+                if (s->code_addr == cw_ps && i == cw_buf) {
+                    static int shown = 0;
+                    if (shown++ < 20) {
+                        const uint16_t* h = (const uint16_t*)(S.ctx->mem_base + base);
+                        fprintf(stderr, "[cpu-watch] bind 0x%llx (%u bytes): %u %u %u %u %u %u %u %u | [256..259] %u %u %u %u | [2000..2003] %u %u %u %u\n",
+                                (unsigned long long)base, bound_bytes, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[256],
+                                h[257], h[258], h[259], h[2000], h[2001], h[2002], h[2003]);
+                    }
+                    CpuWriteWatchArm(base, bound_bytes);
+                }
+            }
+            // debug: PS4_GNM_DIAG_BUF_OVERLAP=1 logs (once per address) buffers read over GPU-owned surfaces,
+            // whose texels guest memory does not have
+            if (static const bool diag = getenv("PS4_GNM_DIAG_BUF_OVERLAP") != nullptr;
+                diag && !bb.is_written && S.tex->OverlapsGpuTexture(base, bound_bytes)) {
+                static std::set<uint64_t>& seen = *new std::set<uint64_t>;
+                if (seen.insert(base).second) {
+                    const uint64_t lo = base, hi = base + bound_bytes;
+                    fprintf(stderr, "[gnm-diag] shader 0x%llx reads buffer 0x%llx (%u bytes) over GPU-owned surfaces:\n",
+                            (unsigned long long)s->code_addr, (unsigned long long)base, bound_bytes);
+                    S.tex->ForEachGpuTexture(^(uint64_t a, int kind, id<MTLTexture> t) {
+                        if (a >= lo && a < hi)
+                            fprintf(stderr, "[gnm-diag]   +0x%llx kind %d fmt %lu %lux%lu\n", (unsigned long long)(a - lo), kind,
+                                    (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height);
+                    });
+                }
+            }
             if (ShouldTrace()) {
-                fprintf(stderr, "[gnm-trace]    buf[%u] 0x%llx size %u stride %u%s\n", i, (unsigned long long)base,
-                        bd.size_bytes, bd.stride, bb.is_written ? " written" : "");
+                fprintf(stderr, "[gnm-trace]    buf[%u] 0x%llx size %u stride %u%s fmt %u/%u\n", i, (unsigned long long)base,
+                        bd.size_bytes, bd.stride, bb.is_written ? " written" : "", bd.data_format, bd.num_format);
                 if (bd.stride == 32 && bd.size_bytes > 4096) TraceVertexStream(bd.base_address);
-                static const bool dumpbufs = getenv("PS4_GNM_TRACE_BUFS") != nullptr;
-                if (dumpbufs && bd.size_bytes <= 512) {
+                // PS4_GNM_TRACE_BUFS[=<max bytes>, default 512]: print the contents of small buffers
+                static const uint32_t dumpbufs = getenv("PS4_GNM_TRACE_BUFS")
+                                                     ? std::max<uint32_t>(512, (uint32_t)atoi(getenv("PS4_GNM_TRACE_BUFS")))
+                                                     : 0;
+                if (dumpbufs && bd.size_bytes <= dumpbufs) {
                     const uint32_t* w = (const uint32_t*)(S.ctx->mem_base + base);
                     for (uint32_t k = 0; k < bd.size_bytes / 4; k += 8) {
                         fprintf(stderr, "[gnm-trace]      %3u:", k);
@@ -5950,15 +6126,24 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 pd.buf_sizes[bb.buffer_slot] = lim;
             }
             if (static const char* ww = getenv("PS4_GNM_WATCH_WRITES"); ww && bb.is_written) {
-                // debug: which shaders write a buffer containing (or ending right below) addr
-                static const uint64_t wa = strtoull(ww, nullptr, 16);
+                // debug: which shaders write a buffer containing (or ending right below) addr; "<lo>-<hi>":
+                // every buffer overlapping that range (of at least <min> bytes, hex, default 64 KiB: "<lo>-<hi>:<min>"), each shader and base once
+                static char* dash = nullptr;
+                static const uint64_t wa = strtoull(ww, &dash, 16);
+                static char* colon = nullptr;
+                static const uint64_t wb = dash && *dash == '-' ? strtoull(dash + 1, &colon, 16) : 0;
+                static const uint64_t wmin = colon && *colon == ':' ? strtoull(colon + 1, nullptr, 16) : 0x10000;
                 static int nlog = 0;
-                if (nlog < 200 && wa >= bd.base_address && wa < bd.base_address + bd.size_bytes + 0x100000) {
+                static std::set<std::pair<uint64_t, uint64_t>>& seen = *new std::set<std::pair<uint64_t, uint64_t>>;
+                const bool hit = wb ? bd.base_address < wb && bd.base_address + bd.size_bytes > wa && bd.size_bytes >= wmin &&
+                                          seen.insert({s->code_addr, bd.base_address}).second
+                                    : wa >= bd.base_address && wa < bd.base_address + bd.size_bytes + 0x100000;
+                if (nlog < 400 && hit) {
                     nlog++;
-                    fprintf(stderr, "[gnm-watchw] submit %llu shader 0x%llx buf %u: base 0x%llx size 0x%x stride %u "
+                    fprintf(stderr, "[gnm-watchw] submit %llu shader 0x%llx buf %u: base 0x%llx size 0x%x stride %u fmt %u/%u "
                             "nrec %u swz %d tid %d groups %u thr %u%s\n", (unsigned long long)S.submit_idx,
                             (unsigned long long)s->code_addr, i, (unsigned long long)bd.base_address, bd.size_bytes,
-                            bd.stride, bd.num_records, (int)bd.swizzle_enable, (int)bd.add_tid_enable,
+                            bd.stride, bd.data_format, bd.num_format, bd.num_records, (int)bd.swizzle_enable, (int)bd.add_tid_enable,
                             bc.num_workgroups, (*bc.regs)[0x2E07] & 0xffff, wa < bd.base_address + bd.size_bytes ? " (inside)" : " (just past end)");
                 }
             }
@@ -5966,9 +6151,13 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 NoteGpuWrite(base, bd.size_bytes);
                 if (!unbounded) NoteBufferStore(bd.base_address, bd.size_bytes);
                 // a fill of CMASK/HTILE is a fast clear; a read-modify-write is not
-                auto mit = S.meta.find(base);
-                if (mit != S.meta.end() && b.stage == Stage::Compute && !bb.is_read && IsBufferFill(s, flat))
-                    ArmMetaClear(mit->second, bd.size_bytes, S.committed_seq + 1);
+                if (b.stage == Stage::Compute && !bb.is_read && IsBufferFill(s, flat)) {
+                    auto mit = S.meta.find(base);
+                    uint32_t value = 0;
+                    if (mit != S.meta.end()) ArmMetaClear(mit->second, bd.size_bytes, S.committed_seq + 1);
+                    else if (const bool known = FillValueOf(s, flat, &value); true)
+                        NoteMetaFill(base, bd.size_bytes, value, known);
+                }
             }
             break;
         }
@@ -6084,6 +6273,34 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 tex = mc;
             } else {
                 tex = SampleOrderCopy(SampledTexture(img), false);
+                static const char* dump3d = getenv("PS4_GNM_DUMP_3D");
+                if (dump3d && tex && tex.textureType == MTLTextureType3D) {
+                    static std::unordered_set<uint64_t>& dumped3d = *new std::unordered_set<uint64_t>;
+                    SurfaceLayout lay;
+                    const SurfaceDesc sd = img.ToSurfaceDesc();
+                    std::vector<uint8_t> det;
+                    if (dumped3d.insert(img.address).second && ComputeSurfaceLayout(sd, &lay) &&
+                        img.address + lay.total_size <= S.ctx->mem_size && S.tex->ReadRaw(tex, &det)) {
+                        char path[1024];
+                        snprintf(path, sizeof(path), "%s/tex3d_%llx_%ux%ux%u_tile%u_tiled.bin", dump3d,
+                                 (unsigned long long)img.address, img.width, img.height, (uint32_t)tex.depth,
+                                 (uint32_t)img.tile_mode);
+                        if (FILE* f = fopen(path, "wb")) {
+                            fwrite(S.ctx->mem_base + img.address, 1, lay.total_size, f);
+                            fclose(f);
+                        }
+                        snprintf(path, sizeof(path), "%s/tex3d_%llx_%ux%ux%u_fmt%lu_detiled.bin", dump3d,
+                                 (unsigned long long)img.address, img.width, img.height, (uint32_t)tex.depth,
+                                 (unsigned long)tex.pixelFormat);
+                        if (FILE* f = fopen(path, "wb")) {
+                            fwrite(det.data(), 1, det.size(), f);
+                            fclose(f);
+                        }
+                        fprintf(stderr, "[gnm-draw] dumped 3D texture 0x%llx (%u tiled bytes, pitch %u height %u slices %u)\n",
+                                (unsigned long long)img.address, lay.total_size, lay.mips[0].pitch, lay.mips[0].height,
+                                lay.mips[0].slices);
+                    }
+                }
                 static const bool texdbg3d = getenv("PS4_GNM_TEXDBG3D") != nullptr;
                 if (texdbg3d && tex && tex.textureType == MTLTextureType3D && tex.storageMode == MTLStorageModeShared) {
                     static std::unordered_set<uint64_t>& seen3d = *new std::unordered_set<uint64_t>;
@@ -6106,12 +6323,130 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                                (uint32_t)img.tile_mode);
             }
         }
+        // PS4_GNM_DUMP_TEX=<address>: the first sampled image at that address is written once: its guest
+        // bytes and the bound texture's contents (debugging; needs PS4_SCREENSHOT_DIR).
+        static const uint64_t dump_tex_addr = getenv("PS4_GNM_DUMP_TEX") ? strtoull(getenv("PS4_GNM_DUMP_TEX"), nullptr, 0) : 0;
+        static bool dump_tex_done = false;
+        static const uint64_t dump_tex_after =
+            getenv("PS4_GNM_DUMP_TEX_AFTER") ? strtoull(getenv("PS4_GNM_DUMP_TEX_AFTER"), nullptr, 0) : 0;
+        // PS4_GNM_DUMP_TEX_PS=<shader address>: the same for every image that shader samples, each once
+        static const uint64_t dump_tex_ps = getenv("PS4_GNM_DUMP_TEX_PS") ? strtoull(getenv("PS4_GNM_DUMP_TEX_PS"), nullptr, 0) : 0;
+        static std::set<uint64_t> dump_tex_ps_done;
+        const bool dump_for_ps = dump_tex_ps && s->code_addr == dump_tex_ps && tex && !ib.is_storage &&
+                                 S.present_idx >= dump_tex_after && dump_tex_ps_done.insert(img.address).second;
+        if (dump_for_ps || (dump_tex_addr && !dump_tex_done && tex && !ib.is_storage && img.address == dump_tex_addr &&
+                            S.present_idx >= dump_tex_after)) {
+            if (!dump_for_ps) dump_tex_done = true;
+            static const char* sdir = getenv("PS4_SCREENSHOT_DIR");
+            SurfaceLayout lay;
+            const SurfaceDesc sd = img.ToSurfaceDesc();
+            std::vector<uint8_t> raw;
+            Commit();
+            WaitAll();
+            if (sdir) {
+                char path[1024];
+                if (S.tex->ReadRaw(tex, &raw)) {
+                    snprintf(path, sizeof(path), "%s/tex_%llx_type%lu_fmt%lu_%lux%lu_arr%lu_mips%lu.raw", sdir,
+                             (unsigned long long)img.address, (unsigned long)tex.textureType, (unsigned long)tex.pixelFormat,
+                             (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.arrayLength,
+                             (unsigned long)tex.mipmapLevelCount);
+                    if (FILE* f = fopen(path, "wb")) {
+                        fwrite(raw.data(), 1, raw.size(), f);
+                        fclose(f);
+                    }
+                }
+                // BC-compressed textures (ReadRaw has no layout for them): mip 0 of slice 0 as blocks
+                const NSUInteger pf = tex.pixelFormat;
+                const NSUInteger block_bytes = (pf >= 130 && pf <= 131) || (pf >= 140 && pf <= 141) ? 8
+                                               : (pf >= 132 && pf <= 153)                              ? 16
+                                                                                                       : 0;
+                if (raw.empty() && block_bytes) {
+                    static id<MTLCommandQueue> q = [S.dev newCommandQueue];
+                    const NSUInteger bw = (tex.width + 3) / 4, bh = (tex.height + 3) / 4;
+                    id<MTLBuffer> rb = [S.dev newBufferWithLength:bw * bh * block_bytes options:MTLResourceStorageModeShared];
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                             sourceSize:MTLSizeMake(tex.width, tex.height, 1) toBuffer:rb destinationOffset:0
+                 destinationBytesPerRow:bw * block_bytes destinationBytesPerImage:bw * bh * block_bytes];
+                    [bl endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    snprintf(path, sizeof(path), "%s/tex_%llx_bc%lu_%lux%lu_mip0.raw", sdir, (unsigned long long)img.address,
+                             (unsigned long)pf, (unsigned long)tex.width, (unsigned long)tex.height);
+                    if (FILE* f = fopen(path, "wb")) {
+                        fwrite(rb.contents, 1, rb.length, f);
+                        fclose(f);
+                    }
+                }
+                uint64_t zero_bytes = 0, guest_bytes = 0;
+                if (ComputeSurfaceLayout(sd, &lay) && img.address + lay.total_size <= S.ctx->mem_size) {
+                    guest_bytes = lay.total_size;
+                    const uint8_t* g = S.ctx->mem_base + img.address;
+                    for (uint64_t k = 0; k < guest_bytes; ++k) zero_bytes += g[k] == 0;
+                    snprintf(path, sizeof(path), "%s/tex_%llx_guest_tile%u_%u.bin", sdir, (unsigned long long)img.address,
+                             (uint32_t)img.tile_mode, lay.total_size);
+                    if (FILE* f = fopen(path, "wb")) {
+                        fwrite(g, 1, lay.total_size, f);
+                        fclose(f);
+                    }
+                }
+                // GPU-owned surfaces starting inside the texture's guest range
+                const uint64_t lo = img.address, hi = img.address + std::max<uint64_t>(guest_bytes, 1);
+                S.tex->ForEachGpuTexture(^(uint64_t a, int kind, id<MTLTexture> t) {
+                    if (a >= lo && a < hi)
+                        fprintf(stderr, "[gnm-draw]   GPU-owned surface at +0x%llx: kind %d fmt %lu %lux%lu\n",
+                                (unsigned long long)(a - lo), kind, (unsigned long)t.pixelFormat, (unsigned long)t.width,
+                                (unsigned long)t.height);
+                });
+                fprintf(stderr, "[gnm-draw] dumped texture 0x%llx (type %lu fmt %lu %lux%lu, %lu slices, %lu mips, %zu bytes; T# %u layers %u levels; guest %llu bytes, %llu zero)\n",
+                        (unsigned long long)img.address, (unsigned long)tex.textureType, (unsigned long)tex.pixelFormat,
+                        (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.arrayLength,
+                        (unsigned long)tex.mipmapLevelCount, raw.size(), img.num_layers, img.num_levels,
+                        (unsigned long long)guest_bytes, (unsigned long long)zero_bytes);
+            }
+        }
+        // PS4_GNM_DEBUG_BLACK_TEX=<address>: a sampled image at that address reads as zeros (debugging).
+        static const uint64_t black_addr =
+            getenv("PS4_GNM_DEBUG_BLACK_TEX") ? strtoull(getenv("PS4_GNM_DEBUG_BLACK_TEX"), nullptr, 0) : 0;
+        if (black_addr && tex && !ib.is_storage && img.address == black_addr) {
+            static std::unordered_map<std::string, id<MTLTexture>>& blacks = *new std::unordered_map<std::string, id<MTLTexture>>;
+            const std::string key = std::to_string((unsigned long)tex.textureType) + "_" + std::to_string((unsigned long)tex.pixelFormat) +
+                                    "_" + std::to_string((unsigned long)tex.width) + "_" + std::to_string((unsigned long)tex.arrayLength) +
+                                    "_" + std::to_string((unsigned long)tex.mipmapLevelCount);
+            __strong id<MTLTexture>& black = blacks[key];
+            if (!black) {
+                MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+                td.textureType = tex.textureType;
+                td.pixelFormat = tex.pixelFormat;
+                td.width = tex.width;
+                td.height = tex.height;
+                td.depth = tex.depth;
+                td.arrayLength = tex.arrayLength;
+                td.mipmapLevelCount = tex.mipmapLevelCount;
+                td.storageMode = MTLStorageModeShared;
+                td.usage = MTLTextureUsageShaderRead;
+                black = [S.dev newTextureWithDescriptor:td];
+                const size_t row = 16 * tex.width;
+                std::vector<uint8_t> zeros(row * tex.height, 0);
+                const NSUInteger slices = tex.textureType == MTLTextureTypeCube ? 6 * tex.arrayLength :
+                                          tex.textureType == MTLTextureTypeCubeArray ? 6 * tex.arrayLength : tex.arrayLength;
+                for (NSUInteger m = 0; black && m < tex.mipmapLevelCount; ++m)
+                    for (NSUInteger sl = 0; sl < slices; ++sl)
+                        [black replaceRegion:MTLRegionMake2D(0, 0, std::max<NSUInteger>(1, tex.width >> m), std::max<NSUInteger>(1, tex.height >> m))
+                                 mipmapLevel:m slice:sl withBytes:zeros.data() bytesPerRow:row bytesPerImage:0];
+                fprintf(stderr, "[gnm-draw] debug: image 0x%llx reads as zeros\n", (unsigned long long)black_addr);
+            }
+            if (black) tex = black;
+        }
         if (ShouldTrace())
-            fprintf(stderr, "[gnm-trace]    %s img[%u] slot %u %s%s addr=0x%llx fmt=%u/%u %ux%u type=%u tile=%u -> %s\n",
+            fprintf(stderr, "[gnm-trace]    %s img[%u] slot %u %s%s addr=0x%llx fmt=%u/%u %ux%u type=%u tile=%u -> %s mtl %lu want %u layers %lu/%u base %u levels %u-%u min_lod %.2f\n",
                     b.stage == Stage::Vertex ? "VS" : b.stage == Stage::Fragment ? "PS" : "CS", i, ib.msl_texture,
                     ib.is_storage ? "storage" : "sampled", ib.is_depth ? " depth" : "", (unsigned long long)img.address,
                     img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type, (uint32_t)img.tile_mode,
-                    tex ? "ok" : "nil");
+                    tex ? "ok" : "nil", tex ? (unsigned long)tex.pixelFormat : 0ul, (uint32_t)img.pixel.mtl_format,
+                    tex ? (unsigned long)tex.arrayLength : 0ul, img.num_layers, img.base_array, img.base_level,
+                    img.last_level, img.min_lod);
         if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts ? &*table_counts : nullptr);
         const MTLTextureType want = ShaderTextureType(ib);
         if (want == MTLTextureType2DMultisample && tex && tex.textureType == MTLTextureType2D) {
@@ -6131,6 +6466,12 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                     nlevels = 1;
                 } else if (ib.is_storage) {
                     nlevels = 1;
+                } else if (img.min_lod >= 1.f) {
+                    // T# MIN_LOD: levels finer than it are not sampled (streamed textures whose
+                    // finer levels are not loaded yet)
+                    const uint32_t skip = std::min<uint32_t>((uint32_t)img.min_lod, nlevels - 1);
+                    level += skip;
+                    nlevels -= skip;
                 }
                 v = AdaptTexture(tex, want, img, level, nlevels);
             }
@@ -6152,6 +6493,8 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                  (unsigned long long)s->code_addr, i);
         }
         if (cap::g_pass) cap::NoteSampler(b.stage, i, ss);
+        if (ShouldTrace())
+            fprintf(stderr, "[gnm-trace]    samp[%u] S# %08x %08x %08x %08x\n", i, ss[0], ss[1], ss[2], ss[3]);
         b.Sampler(GetSampler(ss, sb.is_depth), sb.msl_sampler);
     }
 
@@ -6159,6 +6502,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         const ps4gnm_push::Padded padded(pd);
         b.Bytes(padded.bytes, sizeof(padded.bytes), (uint32_t)s->info.msl_push_constant_buffer);
     }
+    if (b.stage != Stage::Vertex) b.Bytes(&bc.loop_budget, sizeof(bc.loop_budget), ps4gnm::kLoopBudgetSlot);
     return true;
 }
 
@@ -6414,10 +6758,84 @@ void SyncR32fToDepth(uint64_t addr, id<MTLTexture> src) {
 // and the CPU reads it behind a fence.
 // shortcut: the whole image is copied (the CPU must not write other texels of it meanwhile), and
 // stores by draws are not copied.
+// debug: PS4_GNM_DIAG_LINEAR=1 logs each small image copied to guest memory once (with the
+// dispatch's shader), and its bytes at every present (DiagLinearValues).
+std::map<uint64_t, uint64_t>& DiagLinearSeen() {
+    static auto& m = *new std::map<uint64_t, uint64_t>;
+    return m;
+}
+uint64_t g_diag_linear_cs = 0;
+
+// debug: PS4_GNM_BURST_ON_LETTERS=<first present>: new letters copied to a glyph sheet (a name tag, a leaderboard)
+// start a burst: a screenshot and a trace every 10th present for 150 presents (six bursts at most,
+// 20 s apart).
+uint64_t g_burst_from = 0;
+void BurstOnLetters() {
+    static const char* e = getenv("PS4_GNM_BURST_ON_LETTERS");
+    static const uint64_t from = e ? strtoull(e, nullptr, 0) : 0;
+    static int bursts = 0;
+    static uint64_t last = 0;
+    if (!e || S.present_idx < from || bursts >= 6 || (last && S.present_idx < last + 1200)) return;
+    last = S.present_idx;
+    bursts++;
+    g_burst_from = S.present_idx;
+    fprintf(stderr, "[burst] %d starts at present %llu\n", bursts, (unsigned long long)S.present_idx);
+}
+
+void BurstStep() {
+    if (!g_burst_from || S.present_idx > g_burst_from + 150) return;
+    static uint64_t last = 0;
+    if (S.present_idx == last || (S.present_idx - g_burst_from) % 10) return;
+    last = S.present_idx;
+    if (&g_ps4_screenshot_request) g_ps4_screenshot_request = 1;
+    g_ps4_gnm_dump_request |= (S.present_idx - g_burst_from) % 30 ? 4 : 5; // every third: render targets too
+    fprintf(stderr, "[burst] present %llu: screenshot and trace\n", (unsigned long long)S.present_idx);
+}
+
+// debug: PS4_GNM_WATCH_CPU_RANGE=<guest addr>:<size>: the CPU write watch (CpuWriteWatchArm) over that
+// range, armed again at each present
+void WatchCpuRange() {
+    static const char* e = getenv("PS4_GNM_WATCH_CPU_RANGE");
+    if (!e) return;
+    char* end = nullptr;
+    static const uint64_t addr = strtoull(e, &end, 0);
+    static const uint64_t size = end && *end == ':' ? strtoull(end + 1, nullptr, 0) : 0;
+    if (size) CpuWriteWatchArm(addr, size);
+}
+
+void DiagLinearValues() {
+    BurstStep();
+    WatchCpuRange();
+    static const bool on = getenv("PS4_GNM_DIAG_LINEAR") != nullptr;
+    if (!on || DiagLinearSeen().empty()) return;
+    static uint64_t last_present = ~0ull;
+    if (S.present_idx == last_present) return;
+    last_present = S.present_idx;
+    std::string line;
+    char buf[64];
+    for (auto& [addr, size] : DiagLinearSeen()) {
+        float v[4] = {};
+        if (!ReadGuest(S.ctx, addr, v, (size_t)std::min<uint64_t>(size, 16))) continue;
+        snprintf(buf, sizeof(buf), " %llx:", (unsigned long long)addr);
+        line += buf;
+        for (uint64_t k = 0; k < std::min<uint64_t>(size, 16) / 4; ++k) {
+            snprintf(buf, sizeof(buf), "%s%.4g", k ? "," : "", v[k]);
+            line += buf;
+        }
+    }
+    fprintf(stderr, "[gnm-lin] present %llu%s\n", (unsigned long long)S.present_idx, line.c_str());
+}
+
 void WriteLinearStores() {
     EndEncoders();
     EnsureCmd();
+    static const bool diag = getenv("PS4_GNM_DIAG_LINEAR") != nullptr;
     for (auto& [ls, tex] : S.linear_stores) {
+        if (diag && DiagLinearSeen().size() < 24 && DiagLinearSeen().emplace(ls.address, ls.slice_bytes * ls.slices).second)
+            fprintf(stderr, "[gnm-lin] new 0x%llx %ux%ux%u fmt %u, %llu bytes, CS 0x%llx, present %llu\n",
+                    (unsigned long long)ls.address, ls.width, ls.height, ls.slices, (unsigned)tex.pixelFormat,
+                    (unsigned long long)(ls.slice_bytes * ls.slices), (unsigned long long)g_diag_linear_cs,
+                    (unsigned long long)S.present_idx);
         const uint64_t size = ls.slice_bytes * ls.slices;
         id<MTLBuffer> db = nil;
         uint64_t off = 0;
@@ -6428,7 +6846,10 @@ void WriteLinearStores() {
             continue;
         }
         S.be->BeginCopies();
-        for (uint32_t z = 0; z < ls.slices; ++z)
+        for (const TexelAt& t : ls.texels)
+            S.be->CopyTextureToBuffer(tex, MTLSizeMake(1, 1, 1), db, ls.row_bytes, off + t.offset, 0,
+                                      MTLOriginMake(t.x, t.y, 0));
+        for (uint32_t z = 0; ls.texels.empty() && z < ls.slices; ++z)
             S.be->CopyTextureToBuffer(tex, MTLSizeMake(ls.width, ls.height, 1), db, ls.row_bytes, off + z * ls.slice_bytes, z);
         S.be->EndEncoder();
         S.pending = true;
@@ -6680,7 +7101,7 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const bool volume = img.mtl_texture_type == MTLTextureType3D;
     if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2 && img.mtl_texture_type != MTLTextureType2DArray))
         return nil;
-    if (packed && (img.mtl_texture_type != MTLTextureType2D || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) ||
+    if (packed && ((img.mtl_texture_type != MTLTextureType2D && img.mtl_texture_type != MTLTextureType2DArray) || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) ||
                    (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin)))
         return nil;
     const uint32_t total_slices =
@@ -6846,7 +7267,8 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
         const uint32_t w = std::max(1u, img.width >> m), h = std::max(1u, img.height >> m);
         id<MTLTexture> src = srcs[m];
         if (packed) {
-            S.be->CopyPackedMipLevel(src, staging, mc.tex, m, MTLSizeMake(w, h, 1));
+            for (uint32_t sl = 0; sl < want_slices; ++sl)
+                S.be->CopyPackedMipLevel(src, first_slice + sl, staging, mc.tex, sl, m, MTLSizeMake(w, h, 1));
             continue;
         }
         if (!src || src.sampleCount > 1 || src.width < w || src.height < h) continue;
@@ -7862,8 +8284,21 @@ void ComputeEncoder() {
 
 using ps4gnm_clear::ClearColorFor; // raw clear words -> MTLClearColor (ps4_gnm_clear_color.h)
 
-void RegisterMeta(uint64_t addr) {
-    if (addr) S.meta.emplace(addr, MetaState{});
+void RegisterMeta(uint64_t addr, bool htile = false) {
+    if (!addr) return;
+    const auto [it, added] = S.meta.emplace(addr, MetaState{});
+    if (!added) return;
+    // drawn for the first time: the last fill of this metadata came before its address was known
+    for (auto f = S.meta_fills.rbegin(); f != S.meta_fills.rend(); ++f) {
+        if (addr < f->base || addr >= f->base + f->size) continue;
+        const bool clears = !f->value_known || (htile ? (f->value & 0xf) == 0 : f->value == 0);
+        if (f->present + 1 >= S.present_idx && clears) {
+            ArmMetaClear(it->second, f->base + f->size - addr, f->seq);
+            RLog(htile ? "first-clear-htile" : "first-clear-cmask", "fast clear of a surface drawn for the first time (metadata 0x%llx, value 0x%x)",
+                 (unsigned long long)addr, f->value);
+        }
+        return;
+    }
 }
 
 // shortcut: a DCC memory later reused by another surface keeps naming this target until one with
@@ -9098,6 +9533,75 @@ const volatile uint32_t* QuadNeed() { return S.quad_need ? (const volatile uint3
 // Without the kernel the copy is made on the CPU from the final record (counted as on the CPU). A
 // record that pending GPU work writes, or one that cannot be copied (no arena memory), is used as
 // it is and counted ("record offsets unchecked"): such a draw is never skipped for this.
+// Indirect draw records read before their writer landed hold garbage counts (billions of vertices
+// or instances: a GPU hang). The record is copied on the GPU, made empty when its vertex or index
+// count, instance count or their product is over the limits; the draw uses the copy. Counted.
+constexpr uint32_t kDrawCapCount = 1u << 24, kDrawCapInstances = 1u << 20;
+constexpr uint64_t kDrawCapTotal = 1ull << 28;
+id<MTLComputePipelineState> g_draw_cap_pso = nil;
+id<MTLBuffer> g_draw_cap_count = nil;
+
+bool DrawCapReady() {
+    static bool tried = false;
+    if (tried) return g_draw_cap_pso != nil;
+    tried = true;
+    static const char* kMsl = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void ps4_draw_cap(const device uint* in [[buffer(0)]], device uint* out [[buffer(1)]],
+                         device atomic_uint* capped [[buffer(2)]], constant uint4& p [[buffer(3)]]) {
+    uint w[5];
+    for (uint i = 0; i < p.x; ++i) w[i] = in[i];
+    const bool over = w[0] > p.y || w[1] > p.z || ulong(w[0]) * ulong(w[1]) > (ulong(p.w) << 8);
+    if (over) {
+        w[0] = 0;
+        w[1] = 0;
+        atomic_fetch_add_explicit(capped, 1u, memory_order_relaxed);
+    }
+    for (uint i = 0; i < p.x; ++i) out[i] = w[i];
+}
+)";
+    NSError* err = nil;
+    id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(kMsl) options:nil error:&err];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ps4_draw_cap"] : nil;
+    g_draw_cap_pso = fn ? [S.dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    g_draw_cap_count = [S.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    if (g_draw_cap_count) S.be->MakeResident(g_draw_cap_count, GnmResidencyClass::Builtin);
+    if (!g_draw_cap_pso || !g_draw_cap_count) {
+        g_draw_cap_pso = nil;
+        fprintf(stderr, "[gnm-draw] indirect draw cap unavailable: %s\n", err ? err.localizedDescription.UTF8String : "no buffer");
+        return false;
+    }
+    return true;
+}
+
+uint32_t DrawCapCount() { return g_draw_cap_count ? *(volatile uint32_t*)g_draw_cap_count.contents : 0; }
+
+void CapIndirectDraw(bool indexed, __strong id<MTLBuffer>* buf, uint64_t* off) {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_INDIRECT_CAP");
+        return !e || strtoul(e, nullptr, 0) != 0;
+    }();
+    if (!on || !BackendHas(kGnmCapCompute) || !DrawCapReady()) return;
+    id<MTLBuffer> b = nil;
+    size_t aoff = 0;
+    void* p = nullptr;
+    if (!S.arena.Alloc(S.dev, 20, 16, &b, &aoff, &p)) return;
+    const uint32_t params[4] = {indexed ? 5u : 4u, kDrawCapCount, kDrawCapInstances, (uint32_t)(kDrawCapTotal >> 8)};
+    ComputeEncoder();
+    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
+    S.be->SetComputePipeline(g_draw_cap_pso);
+    S.be->BindBuffer(GnmStage::Compute, 0, *buf, *off);
+    S.be->BindBuffer(GnmStage::Compute, 1, b, aoff);
+    S.be->BindBuffer(GnmStage::Compute, 2, g_draw_cap_count, 0);
+    S.be->BindBytes(GnmStage::Compute, 3, params, sizeof(params));
+    S.be->DispatchThreads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    g_cstate.Reset(S.be->EncoderSerial());
+    S.be->EndEncoder();
+    LogWork("draw-cap");
+    *buf = b;
+    *off = aoff;
+}
+
 void IndirectRecordOffsets(const DrawArgs& a, uint32_t vertex_offset, uint32_t instance_offset, __strong id<MTLBuffer>* buf,
                            uint64_t* off) {
     const uint32_t n = a.indexed ? 5 : 4;
@@ -9901,6 +10405,67 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
     if (!WriteTexturePng(rt, path)) fprintf(stderr, "[gnm-draw] dump draw: cannot write %s\n", path);
 }
 
+// PS4_GNM_DUMP_PS=<pixel shader address> with a "dumprt" request (PS4_PAD_CTL): right after that
+// shader's draw, write its color target 0, the surface at PS4_GNM_DUMP_PS_TEX and every 3D texture of
+// width 32 raw (debugging).
+extern "C" void ps4gnm_ScanCellWords(uint8_t* mem_base, uint64_t lo, uint64_t hi, uint32_t min_run);
+
+void DumpPsInputs(id<MTLTexture> rt, uint64_t ps) {
+    if (const char* sc = getenv("PS4_GNM_SCAN_CELLS")) { // debug: <lo>-<hi> (hex)
+        char* e = nullptr;
+        const uint64_t lo = strtoull(sc, &e, 16), hi = e && *e == '-' ? strtoull(e + 1, nullptr, 16) : 0;
+        if (hi > lo && hi <= S.ctx->mem_size) ps4gnm_ScanCellWords(S.ctx->mem_base, lo, hi, 256);
+    }
+    static const char* dir = getenv("PS4_SCREENSHOT_DIR");
+    static const std::vector<uint64_t> tex_addrs = [] {
+        std::vector<uint64_t> v;
+        for (const char* c = getenv("PS4_GNM_DUMP_PS_TEX"); c && *c;) {
+            char* e = nullptr;
+            v.push_back(strtoull(c, &e, 0));
+            c = (e && *e == ',') ? e + 1 : nullptr;
+        }
+        return v;
+    }();
+    if (!dir) return;
+    Commit();
+    WaitAll();
+    auto write = [&](const char* what, uint64_t addr, id<MTLTexture> t) {
+        std::vector<uint8_t> raw;
+        if (!S.tex->ReadRaw(t, &raw)) return;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/psin_%llu_%llx_%s_%llx_f%lu_%lux%lux%lu.raw", dir, (unsigned long long)S.present_idx,
+                 (unsigned long long)ps, what, (unsigned long long)addr, (unsigned long)t.pixelFormat,
+                 (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth);
+        if (FILE* f = fopen(path, "wb")) {
+            fwrite(raw.data(), 1, raw.size(), f);
+            fclose(f);
+        }
+    };
+    if (rt) write("rt", 0, rt);
+    // PS4_GNM_DUMP_PS_MEM=<addr>:<size>,...: guest memory as the GPU left it
+    for (const char* c = getenv("PS4_GNM_DUMP_PS_MEM"); c && *c;) {
+        char* e = nullptr;
+        const uint64_t a = strtoull(c, &e, 0);
+        const uint64_t n = (e && *e == ':') ? strtoull(e + 1, &e, 0) : 0;
+        c = (e && *e == ',') ? e + 1 : nullptr;
+        if (!n || a + n > S.ctx->mem_size) continue;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/psin_%llu_%llx_mem_%llx_%llu.bin", dir, (unsigned long long)S.present_idx,
+                 (unsigned long long)ps, (unsigned long long)a, (unsigned long long)n);
+        if (FILE* f = fopen(path, "wb")) {
+            fwrite(S.ctx->mem_base + a, 1, n, f);
+            fclose(f);
+        }
+    }
+    S.tex->ForEachGpuTexture(^(uint64_t a, int kind, id<MTLTexture> t) {
+        (void)kind;
+        const bool listed = std::find(tex_addrs.begin(), tex_addrs.end(), a) != tex_addrs.end();
+        if (listed || (t.textureType == MTLTextureType3D && t.width == 32)) write("tex", a, t);
+    });
+    fprintf(stderr, "[gnm-draw] dumped inputs of PS 0x%llx at present %llu\n", (unsigned long long)ps,
+            (unsigned long long)S.present_idx);
+}
+
 // PS4_GNM_DUMP_RT=<present index>: write every GPU color target as PNG (debugging)
 // traced indirect draws: argument address and a label, printed with their final arguments
 // when the targets are dumped (after the GPU finished the frame)
@@ -9926,6 +10491,20 @@ void DumpTargets(uint64_t present_idx) {
     if (!dir || (present_idx != s_req_rt_present && (!env || strtoull(env, nullptr, 0) != present_idx))) return;
     Commit();
     WaitAll();
+    // debug: PS4_GNM_DUMP_RT_MEM=<addr>:<size>,...: guest memory too, as mem_<present>_<addr>.raw
+    for (const char* c = getenv("PS4_GNM_DUMP_RT_MEM"); c && *c;) {
+        char* e = nullptr;
+        const uint64_t addr = strtoull(c, &e, 0);
+        const uint64_t size = e && *e == ':' ? strtoull(e + 1, &e, 0) : 0;
+        c = (e && *e == ',') ? e + 1 : nullptr;
+        if (!size || addr + size > S.ctx->mem_size) continue;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/mem_%llu_%llx.raw", dir, (unsigned long long)present_idx, (unsigned long long)addr);
+        if (FILE* f = fopen(path, "wb")) {
+            fwrite(S.ctx->mem_base + addr, 1, size, f);
+            fclose(f);
+        }
+    }
     for (const auto& [addr, what] : s_traced_indirect) {
         uint32_t a[5] = {};
         ReadGuest(S.ctx, addr, a, sizeof(a));
@@ -10008,6 +10587,21 @@ void DumpTargets(uint64_t present_idx) {
             return;
         }
         if (kind != 1) return;
+        static const bool raw_float = getenv("PS4_GNM_DUMP_RAW_FLOAT") != nullptr;
+        if (raw_float && t.textureType == MTLTextureType2D &&
+            (t.pixelFormat == MTLPixelFormatRG11B10Float || t.pixelFormat == MTLPixelFormatRGBA16Float)) {
+            const size_t w = t.width, h = t.height, bpp = t.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : 4;
+            std::vector<uint8_t> raw;
+            if (tc->ReadRaw(t, &raw) && raw.size() >= w * h * bpp) {
+                char path[1024];
+                snprintf(path, sizeof(path), "%s/rt_%llu_%llx_f%lu_%zux%zu_%zu.raw", dir, (unsigned long long)present_idx,
+                         (unsigned long long)addr, (unsigned long)t.pixelFormat, w, h, bpp);
+                if (FILE* f = fopen(path, "wb")) {
+                    fwrite(raw.data(), 1, w * h * bpp, f);
+                    fclose(f);
+                }
+            }
+        }
         std::vector<uint8_t> px;
         if (!tc->ReadTextureBGRA8(t, DataFormat::FormatInvalid, NumberFormat::Unorm, CompMapping{}, &px)) {
             // integer formats: write the raw texels (rt_<present>_<addr>_f<fmt>_<w>x<h>_<bpp>.raw)
@@ -10074,6 +10668,7 @@ void DumpTargets(uint64_t present_idx) {
 }
 
 bool ShouldTrace() {
+    if (g_trace_stage) return true;
     const uint64_t idx = S.trace_by_present ? S.present_idx : S.submit_idx;
     return S.trace_count && idx >= S.trace_start && idx < S.trace_start + S.trace_count;
 }
@@ -10316,6 +10911,7 @@ bool Init(GuestContext* ctx) {
                                                                                   QOS_CLASS_USER_INTERACTIVE, 0))];
         S.tex = new TextureCache(S.dev, S.be->SideQueue(), proc->mem_base, proc->mem_size);
         S.tex->SetHooks(TextureCache::TextureHooks{nullptr, ResidentTexture, ReleasedTexture});
+        S.tex->SetCompletedSource(&S.completed_pub);
         S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture, LayersToVolume, VolumeToLayers});
         if (ps4_metal_screen_get_device()) { // not under the replay: it never presents
             ps4_metal_screen_set_texture_hooks(ScreenTextureCreated, ScreenTextureReleased, nullptr);
@@ -11323,6 +11919,8 @@ void NotifyGuestWriteImpl(uint64_t addr, uint64_t size, bool is_fill, uint32_t f
         if (it != S.meta.end()) {
             FlushPendingTess();
             ArmMetaClear(it->second, size, S.committed_seq + 1);
+        } else {
+            NoteMetaFill(addr, size, fill_value, true);
         }
     }
     if (S.tex) S.tex->InvalidateRange(addr, size, false);
@@ -11781,6 +12379,16 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         uint32_t* const ps_ud = r.ps_ud;
         gcn_stage_from_regs(regs, 0x10000, GCN_HW_VS, &vs_addr, vs_ud);
         gcn_stage_from_regs(regs, 0x10000, GCN_HW_PS, &ps_addr, ps_ud);
+        static const std::vector<uint64_t> skip_ps = [] { // debug: PS4_GNM_SKIP_PS=<addr>,...
+            std::vector<uint64_t> v;
+            for (const char* c = getenv("PS4_GNM_SKIP_PS"); c && *c;) {
+                char* e = nullptr;
+                v.push_back(strtoull(c, &e, 0));
+                c = (e && *e == ',') ? e + 1 : nullptr;
+            }
+            return v;
+        }();
+        if (!skip_ps.empty() && std::find(skip_ps.begin(), skip_ps.end(), ps_addr) != skip_ps.end()) return true;
         DrainAsyncCompiles();
         Shader* vs = GetDrawShader(GCN_HW_VS, GCN_SW_VERTEX, vs_rt, vs_addr, vs_ud, rs.depth.bound);
         if (vs && !vs->fn && ShaderCompiling(vs)) { // still compiling in the background
@@ -12221,6 +12829,7 @@ void FlushPendingTess() {
 
         const gcn_push_data push = MakePushData(p.regs);
         BindCtx bc{&p.regs, 1};
+        bc.loop_budget = PixelLoopBudget(p.sc);
         std::string why;
         Binder vb{.stage = Stage::Vertex, .serial = enc_serial};
         S.buffer_stores.clear();
@@ -12442,7 +13051,7 @@ void EncodeTessDraw(DrawRec& r) {
     const DepthTarget& db = rs.depth;
     const bool want_depth = rs.ds.depth_test || rs.ds.stencil_test;
     if (want_depth && db.bound && db.mtl_format) {
-        if (db.htile_enable) RegisterMeta(db.htile_address);
+        if (db.htile_enable) RegisterMeta(db.htile_address, true);
         id<MTLTexture> grown_from = nil;
         const auto stencil_writes = [](const StencilFace& f) {
             return f.write_mask != 0 && (f.fail != MTLStencilOperationKeep || f.depth_fail != MTLStencilOperationKeep ||
@@ -12909,7 +13518,7 @@ void EncodeGsDraw(DrawRec& r) {
     const DepthTarget& db = rs.depth;
     const bool want_depth = rs.ds.depth_test || rs.ds.stencil_test;
     if (want_depth && db.bound && db.mtl_format) {
-        if (db.htile_enable) RegisterMeta(db.htile_address);
+        if (db.htile_enable) RegisterMeta(db.htile_address, true);
         id<MTLTexture> grown_from = nil;
         const auto stencil_writes = [](const StencilFace& f) {
             return f.write_mask != 0 && (f.fail != MTLStencilOperationKeep || f.depth_fail != MTLStencilOperationKeep ||
@@ -13400,6 +14009,7 @@ void EncodeGsDraw(DrawRec& r) {
     S.buffer_stores.clear();
     if (ps) {
         Binder fb{.stage = Stage::Fragment, .serial = enc_serial};
+        bc.loop_budget = PixelLoopBudget(sc);
         if (!BindStage(ps, r.ps_ud, r.ps_flat, fb, bc, push, &why)) {
             RLog("bind", "%s: PS bind failed: %s", args.name, why.c_str());
             NoteSkip(SkipReason::PsBind);
@@ -13855,7 +14465,7 @@ void DrawEncode(DrawRec& r) {
                     regs[0xA000], regs[0xA010], (unsigned long long)regs[0xA012] << 8,
                     (unsigned long long)regs[0xA014] << 8, regs[0xA201]);
         if (want_depth && db.bound && db.mtl_format) {
-            if (db.htile_enable) RegisterMeta(db.htile_address);
+            if (db.htile_enable) RegisterMeta(db.htile_address, true);
             id<MTLTexture> grown_from = nil;
             // a pass that only tests depth/stencil reads the surface: not a write (LastWrittenLocked)
             const auto stencil_writes = [](const StencilFace& f) {
@@ -14203,6 +14813,7 @@ void DrawEncode(DrawRec& r) {
             if (indexed) ib_len = (uint64_t)args.max_index * isz;
             if (args.base_vertex_ud < 0 || args.start_instance_ud < 0)
                 IndirectRecordOffsets(args, vertex_offset, instance_offset, &arg_buf, &arg_off);
+            CapIndirectDraw(indexed, &arg_buf, &arg_off);
         } else if (rs.raster.needs_emulation && !rect) {
             size_t aoff = 0;
             bool ok = false;
@@ -14464,6 +15075,7 @@ void DrawEncode(DrawRec& r) {
 
         const gcn_push_data push = MakePushData(regs);
         BindCtx bc{&regs, 1};
+        bc.loop_budget = PixelLoopBudget(sc);
         std::string why;
         Binder vb{.stage = Stage::Vertex, .serial = enc_serial};
         S.buffer_stores.clear();
@@ -14565,6 +15177,23 @@ void DrawEncode(DrawRec& r) {
                      clr.any() ? " CLEAR" : "", rs.raster.clip_disabled ? " clipdis" : "");
         static const bool dump_draws = getenv("PS4_GNM_DUMP_DRAWS") != nullptr;
         static const uint64_t dump_rt = getenv("PS4_GNM_DUMP_DRAWS_RT") ? strtoull(getenv("PS4_GNM_DUMP_DRAWS_RT"), nullptr, 0) : 0;
+        static const std::vector<uint64_t> dump_ps = [] {
+            std::vector<uint64_t> v;
+            for (const char* c = getenv("PS4_GNM_DUMP_PS"); c && *c;) {
+                char* e = nullptr;
+                v.push_back(strtoull(c, &e, 0));
+                c = (e && *e == ',') ? e + 1 : nullptr;
+            }
+            return v;
+        }();
+        static std::unordered_map<uint64_t, uint64_t>& dumped_for = *new std::unordered_map<uint64_t, uint64_t>;
+        if (!dump_ps.empty() && s_req_rt_present != UINT64_MAX &&
+            std::find(dump_ps.begin(), dump_ps.end(), ps_addr) != dump_ps.end() &&
+            dumped_for[ps_addr] != s_req_rt_present + 1 &&
+            (S.present_idx == s_req_rt_present || S.present_idx + 1 == s_req_rt_present)) {
+            dumped_for[ps_addr] = s_req_rt_present + 1;
+            DumpPsInputs(key.color[0], ps_addr);
+        }
         if (dump_draws && key.color[0] && (!dump_rt || dump_rt == rs.color[0].address)) {
             char what[64];
             snprintf(what, sizeof(what), "ps%llx_rt%llx", (unsigned long long)ps_addr, (unsigned long long)rs.color[0].address);
@@ -14710,6 +15339,122 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
     GmNotify();
 }
 
+uint32_t IndirectCapCount();
+
+struct IndirectRec {
+    uint64_t cs = 0, guest = 0, off = 0, commit = 0;
+    id<MTLBuffer> buf = nil;
+    uint32_t at_encode[3] = {};
+    double encode_ms = 0;
+};
+std::mutex g_ind_mu;
+IndirectRec g_ind[64];
+uint64_t g_ind_n = 0;
+
+void NoteIndirect(uint64_t cs, uint64_t guest, id<MTLBuffer> buf, uint64_t off) {
+    std::lock_guard<std::mutex> lk(g_ind_mu);
+    IndirectRec& r = g_ind[g_ind_n++ % 64];
+    r.cs = cs;
+    r.guest = guest;
+    r.buf = buf;
+    r.off = off;
+    if (S.ctx && guest + 12 <= S.ctx->mem_size) memcpy(r.at_encode, S.ctx->mem_base + guest, 12);
+    r.encode_ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+    std::lock_guard<std::mutex> fk(S.fence_mu);
+    r.commit = S.committed_seq + 1;
+}
+
+void ReportIndirect(const char* why) {
+    const uint64_t done = S.be ? S.be->CompletedSeq() : 0;
+    std::lock_guard<std::mutex> lk(g_ind_mu);
+    fprintf(stderr, "[gnm-indirect] %s: last %llu indirect dispatches (command buffers completed up to %llu, committed %llu)\n", why,
+            (unsigned long long)std::min<uint64_t>(g_ind_n, 64), (unsigned long long)done, (unsigned long long)S.committed_seq);
+    for (uint64_t i = g_ind_n > 64 ? g_ind_n - 64 : 0; i < g_ind_n; ++i) {
+        const IndirectRec& r = g_ind[i % 64];
+        uint32_t b[3] = {}, g[3] = {};
+        const bool readable = r.buf && r.buf.storageMode != MTLStorageModePrivate && r.off + 12 <= r.buf.length;
+        if (readable) memcpy(b, (const uint8_t*)r.buf.contents + r.off, 12);
+        const bool guest = S.ctx && r.guest + 12 <= S.ctx->mem_size;
+        if (guest) memcpy(g, S.ctx->mem_base + r.guest, 12);
+        fprintf(stderr, "[gnm-indirect]   CS 0x%llx in command buffer %llu%s: args 0x%llx at encode %ux%ux%u (%.1f) now buffer %ux%ux%u%s guest %ux%ux%u%s\n",
+                (unsigned long long)r.cs, (unsigned long long)r.commit, r.commit > done ? " (not complete)" : "",
+                (unsigned long long)r.guest, r.at_encode[0], r.at_encode[1], r.at_encode[2], r.encode_ms, b[0], b[1], b[2],
+                readable ? "" : " (private)", g[0], g[1], g[2], guest ? "" : " (out of range)");
+    }
+}
+
+extern "C" void ps4_gnm_report_indirect(const char* why) { ReportIndirect(why); }
+
+// PS4_GNM_INDIRECT_CAP=<groups> (default 65535, 0: off, for draws too: CapIndirectDraw): an indirect
+// dispatch whose group count in any dimension exceeds it, or whose total exceeds 256 times it, runs no groups. Arguments read before their writer landed are garbage
+// counts in the billions, which keep the GPU busy for seconds and hang the whole Mac.
+const uint32_t g_indirect_cap = [] {
+    const char* e = getenv("PS4_GNM_INDIRECT_CAP");
+    return e ? (uint32_t)strtoul(e, nullptr, 0) : 65535u;
+}();
+id<MTLComputePipelineState> g_cap_pso = nil;
+id<MTLBuffer> g_cap_count = nil;
+
+bool IndirectCapReady() {
+    static bool tried = false;
+    if (tried) return g_cap_pso != nil;
+    tried = true;
+    static const char* kCapMsl = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void ps4_indirect_cap(const device uint* in [[buffer(28)]], device uint* out [[buffer(29)]],
+                             device atomic_uint* capped [[buffer(30)]], constant uint& cap [[buffer(27)]]) {
+    const uint x = in[0], y = in[1], z = in[2];
+    const bool over = x > cap || y > cap || z > cap || ulong(x) * ulong(y) * ulong(z) > ulong(cap) * 256ul;
+    out[0] = over ? 0u : x;
+    out[1] = over ? 0u : y;
+    out[2] = over ? 0u : z;
+    if (over) atomic_fetch_add_explicit(capped, 1u, memory_order_relaxed);
+}
+)";
+    NSError* err = nil;
+    id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(kCapMsl) options:nil error:&err];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ps4_indirect_cap"] : nil;
+    g_cap_pso = fn ? [S.dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    g_cap_count = [S.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    if (g_cap_count) S.be->MakeResident(g_cap_count, GnmResidencyClass::Builtin);
+    if (!g_cap_pso || !g_cap_count) {
+        g_cap_pso = nil;
+        fprintf(stderr, "[gnm-draw] indirect dispatch cap unavailable: %s\n",
+                err ? err.localizedDescription.UTF8String : "no buffer");
+        return false;
+    }
+    fprintf(stderr, "[gnm-draw] indirect dispatches capped at %u groups per dimension (PS4_GNM_INDIRECT_CAP)\n",
+            g_indirect_cap);
+    return true;
+}
+
+// Copies the 12 bytes of arguments at (ab, off) into scratch memory, capped, on the open compute
+// encoder; *out/*out_off name the copy. The pipeline is set back to pso; the shader's own
+// bindings (below slot 27) are untouched.
+uint32_t IndirectCapCount() { return g_cap_count ? *(volatile uint32_t*)g_cap_count.contents : 0; }
+
+bool CapIndirectArgs(const GnmComputeSink& enc, id<MTLBuffer> ab, uint64_t off, id<MTLComputePipelineState> pso,
+                     __strong id<MTLBuffer>* out, uint64_t* out_off) {
+    if (!g_indirect_cap || !IndirectCapReady()) return false;
+    id<MTLBuffer> cb = nil;
+    size_t coff = 0;
+    void* ptr = nullptr;
+    if (!S.arena.Alloc(S.dev, 16, 16, &cb, &coff, &ptr)) return false;
+    enc.Barrier();
+    enc.Pipeline(g_cap_pso);
+    enc.Buffer(28, ab, off);
+    enc.Buffer(29, cb, coff);
+    enc.Buffer(30, g_cap_count, 0);
+    enc.Bytes(27, &g_indirect_cap, sizeof(g_indirect_cap));
+    enc.Dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    enc.Barrier();
+    enc.Pipeline(pso);
+    *out = cb;
+    *out_off = coff;
+    return true;
+}
+
+
 // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
 // the open compute encoder (nil). args: indirect arguments to dispatch with instead of r's size
 // (a guest memory pass: the gate's). tex_out: records the textures bound; tex_in: binds these
@@ -14733,6 +15478,8 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
         S.be->SetComputePipeline(pso);
     gcn_push_data push = MakePushData(regs);
     BindCtx bc{&regs, r.indirect_addr ? 1024u : r.dim_x * r.dim_y * r.dim_z};
+    if (!r.indirect_addr)
+        bc.loop_budget = ps4gnm::LoopBudgetFor((uint64_t)r.dim_x * r.dim_y * r.dim_z * tg.width * tg.height * tg.depth);
     Binder b{.stage = Stage::Compute, .raw = forced, .serial = serial, .textures_out = tex_out, .textures_in = tex_in};
     std::string why;
     if (!forced) S.storage_bound.clear(), S.linear_stores.clear();
@@ -14760,7 +15507,10 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
         }
     }
     if (args) {
-        enc.DispatchIndirect(args, args_off, tg);
+        id<MTLBuffer> capped = nil;
+        uint64_t capped_off = 0;
+        if (CapIndirectArgs(enc, args, args_off, pso, &capped, &capped_off)) enc.DispatchIndirect(capped, capped_off, tg);
+        else enc.DispatchIndirect(args, args_off, tg);
     } else if (r.indirect_addr) {
         id<MTLBuffer> ab;
         uint64_t off;
@@ -14769,6 +15519,13 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
                  (unsigned long long)r.addr, (unsigned long long)r.indirect_addr);
             NoteSkip(SkipReason::CsIndirectArgs);
             return false;
+        }
+        if (!forced) NoteIndirect(r.addr, r.indirect_addr, ab, off);
+        id<MTLBuffer> capped = nil;
+        uint64_t capped_off = 0;
+        if (CapIndirectArgs(enc, ab, off, pso, &capped, &capped_off)) {
+            ab = capped;
+            off = capped_off;
         }
         enc.DispatchIndirect(ab, off, tg);
     } else {
@@ -15741,7 +16498,14 @@ id<MTLTexture> AsyncSnapRead(const ImageDesc& img) {
                     img.width, img.height, (unsigned long long)img.address, img.raw_dfmt, img.raw_nfmt);
         e = &g_entries.back();
     }
-    if (e->w != img.width || e->h != img.height) return nil;
+    if (e->w != img.width || e->h != img.height || e->read.raw_dfmt != img.raw_dfmt ||
+        e->read.raw_nfmt != img.raw_nfmt) {
+        // the surface at this address changed size or format (dynamic resolution): copies of it
+        // follow from now on, the old one is not read
+        e->w = img.width;
+        e->h = img.height;
+        e->valid = false;
+    }
     e->read = img;
     e->armed = true;
     e->last_read = S.present_idx;
@@ -16157,6 +16921,7 @@ void DispatchEncode(DispatchRec*& rp) {
         wr.gm = cs->info.uses_guest_memory ? (ticket ? 2 : 1) : 0;
         wr.ticket = ticket;
         LogWork(wr);
+        g_diag_linear_cs = addr;
         if (!S.linear_stores.empty()) WriteLinearStores();
         if (!S.storage_bound.empty()) SyncStorageToDepth();
         if (ShouldTrace()) {
@@ -16204,8 +16969,14 @@ uint64_t g_flip_next = 0;  // sequence number of the next flip (renderer context
 uint64_t g_flip_done = 0;  // flips completed, in order (g_flip_mu)
 std::map<uint64_t, std::function<void()>> g_flip_ready; // completed before an earlier one (g_flip_mu)
 
+extern "C" int ps4_flip_trace_on(void);
+extern "C" double ps4_flip_trace_ms(void);
+
 void CompleteFlip(uint64_t seq, std::function<void()> fn) {
     std::lock_guard<std::mutex> lk(g_flip_mu);
+    if (ps4_flip_trace_on())
+        fprintf(stderr, "[flip-trace] %.1f renderer flip seq %llu completes (next in order %llu, %zu waiting)\n",
+                ps4_flip_trace_ms(), (unsigned long long)seq, (unsigned long long)g_flip_done, g_flip_ready.size());
     g_flip_ready.emplace(seq, std::move(fn));
     while (!g_flip_ready.empty() && g_flip_ready.begin()->first == g_flip_done) {
         std::function<void()> f = std::move(g_flip_ready.begin()->second);
@@ -16225,6 +16996,9 @@ struct HeldFlip {
 void HeldFlipDone(void* arg, int shown) {
     (void)shown; // a dropped frame's flip completes too, as on the PS4 when a newer flip replaces it
     std::unique_ptr<HeldFlip> h(static_cast<HeldFlip*>(arg));
+    if (ps4_flip_trace_on())
+        fprintf(stderr, "[flip-trace] %.1f held frame seq %llu done (shown %d)\n", ps4_flip_trace_ms(),
+                (unsigned long long)h->seq, shown);
     CompleteFlip(h->seq, std::move(h->on_done));
 }
 
@@ -16580,6 +17354,24 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 }
                 ps4_metal_screen_note_backpressure(0.0);
                 AfterGpu([seq, f = std::move(on_done)]() mutable { CompleteFlip(seq, std::move(f)); });
+            }
+        }
+        if (ps4_flip_trace_on())
+            fprintf(stderr, "[flip-trace] %.1f renderer flip seq %llu: %s (behind held %d)\n", ps4_flip_trace_ms(),
+                    (unsigned long long)seq, drop ? "dropped" : hold ? "held" : "slot", (int)behind_held);
+        {
+            static uint32_t s_capped = 0;
+            const uint32_t capped = IndirectCapCount();
+            if (capped != s_capped) {
+                fprintf(stderr, "[gnm-draw] indirect dispatches with garbage sizes skipped: %u so far\n", capped);
+                s_capped = capped;
+            }
+            DiagLinearValues();
+            static uint32_t s_draws_capped = 0;
+            const uint32_t draws_capped = DrawCapCount();
+            if (draws_capped != s_draws_capped) {
+                fprintf(stderr, "[gnm-draw] indirect draws with garbage sizes skipped: %u so far\n", draws_capped);
+                s_draws_capped = draws_capped;
             }
         }
         S.screen_ms += (CFAbsoluteTimeGetCurrent() - tp0) * 1000.0;

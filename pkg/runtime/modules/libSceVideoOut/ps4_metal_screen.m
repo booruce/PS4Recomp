@@ -400,6 +400,73 @@ static double shot_clock(void) {
 
 __attribute__((constructor)) static void shot_note_start(void) { g_shot_process_start = shot_clock(); }
 
+// debug: PS4_SHOT_IF_BLUE=1 looks at every frame and saves those with areas of pure blue (0, 0, 255)
+// in the lower half; the first ones also request a trace and the render targets of the next frame.
+#define PS4_SHOT_KEEP_BIT (1L << 40) // frame mode: save without looking
+// debug: PS4_SHOT_ON_FADE=<frames> finds dark, flat frames (the fade of a camera cut), then saves the
+// frame <frames> later and requests a trace and the render targets of the next one (six times at most).
+static long shot_fade_delay(void) {
+    static long d = -1;
+    if (d < 0) {
+        const char *e = getenv("PS4_SHOT_ON_FADE");
+        d = e ? atol(e) : 0;
+    }
+    return d;
+}
+static bool shot_fade_watch(void) { return shot_fade_delay() > 0; }
+extern volatile int g_ps4_gnm_dump_request __attribute__((weak));
+static bool shot_fade_hit(const uint8_t *buf, size_t w, size_t h, size_t row, long n) {
+    static long armed = -1, last = -100000;
+    static int count;
+    if (armed >= 0 && n >= armed + shot_fade_delay()) {
+        armed = -1;
+        fprintf(stderr, "[fade-watch] frame %ld: saved, trace requested\n", n);
+        if (&g_ps4_gnm_dump_request) __atomic_fetch_or(&g_ps4_gnm_dump_request, 5, __ATOMIC_ACQ_REL);
+        return true;
+    }
+    if (armed >= 0 || count >= 6 || n - last < 900) return false;
+    double sum = 0, sq = 0;
+    int k = 0;
+    for (size_t y = h / 10; y < h * 9 / 10; y += h / 40)
+        for (size_t x = w / 10; x < w * 9 / 10; x += w / 64) {
+            const uint32_t v = ((const uint32_t *)(buf + y * row))[x];
+            const double l = ((v & 0xff) + ((v >> 8) & 0xff) + ((v >> 16) & 0xff)) / 3.0;
+            sum += l, sq += l * l, k++;
+        }
+    const double mean = sum / k, var = sq / k - mean * mean;
+    if (mean < 25 || mean > 70 || var > 25) return false;
+    armed = n, last = n, count++;
+    fprintf(stderr, "[fade-watch] fade %d at frame %ld (mean %.1f, variance %.1f)\n", count, n, mean, var);
+    return true;
+}
+static bool shot_blue_watch(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("PS4_SHOT_IF_BLUE") != NULL;
+    return on == 1;
+}
+extern volatile int g_ps4_gnm_dump_request __attribute__((weak));
+static bool shot_blue_hit(const uint8_t *buf, size_t w, size_t h, size_t row, long n) {
+    size_t hits = 0, x0 = w, x1 = 0, y0 = h, y1 = 0;
+    for (size_t y = h / 2; y < h; y++) {
+        const uint32_t *p = (const uint32_t *)(buf + y * row);
+        for (size_t x = 0; x < w; x++) {
+            const uint32_t v = p[x]; // BGRA8
+            if ((v & 0xff) < 230 || ((v >> 8) & 0xff) > 24 || ((v >> 16) & 0xff) > 24) continue;
+            hits++;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            y1 = y;
+        }
+    }
+    if (hits < 256) return false;
+    static int count;
+    count++;
+    fprintf(stderr, "[blue-watch] hit %d frame %ld: %zu px, x %zu-%zu y %zu-%zu\n", count, n, hits, x0, x1, y0, y1);
+    if (&g_ps4_gnm_dump_request && (count == 1 || count == 4)) __atomic_fetch_or(&g_ps4_gnm_dump_request, 5, __ATOMIC_ACQ_REL);
+    return count <= 200;
+}
+
 static long screenshot_due(void) {
     static dispatch_once_t once;
     static const char *dir;
@@ -434,9 +501,9 @@ static long screenshot_due(void) {
                     g_shot_every_sec, now - g_shot_process_start, now);
         return ms;
     }
-    if (__atomic_exchange_n(&g_ps4_screenshot_request, 0, __ATOMIC_ACQ_REL)) return n;
-    if (n % every != 0) return -1;
-    return n;
+    if (__atomic_exchange_n(&g_ps4_screenshot_request, 0, __ATOMIC_ACQ_REL)) return n | PS4_SHOT_KEEP_BIT;
+    if (n % every == 0) return n | PS4_SHOT_KEEP_BIT;
+    return shot_blue_watch() || shot_fade_watch() ? n : -1; // checked by write_screenshot_png's caller, saved only on a hit
 }
 
 // A flip that is not shown (no slot, dropped): the frame cadence still counts it, so its
@@ -538,7 +605,13 @@ static void save_screenshot(id<MTLTexture> tex, long n, bool copy_now) {
             b = malloc(row * h);
             if (b) [tex getBytes:b bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
         }
-        if (b) write_screenshot_png(b, w, h, row, n);
+        const bool timed = atomic_load_explicit(&g_shot_time_mode, memory_order_relaxed);
+        if (b && !timed && !(n & PS4_SHOT_KEEP_BIT) && !(shot_blue_watch() && shot_blue_hit(b, w, h, row, n)) &&
+            !(shot_fade_watch() && shot_fade_hit(b, w, h, row, n))) {
+            free(b);
+            b = NULL;
+        }
+        if (b) write_screenshot_png(b, w, h, row, timed ? n : n & ~PS4_SHOT_KEEP_BIT);
         atomic_fetch_sub(&g_shot_pending, 1);
     });
 }
@@ -1730,6 +1803,9 @@ static int held_take(void) {
     return i;
 }
 
+int ps4_flip_trace_on(void);
+double ps4_flip_trace_ms(void);
+
 static void present_held(int i, id<CAMetalDrawable> drawable) {
     HeldFrame *h = &g_held.f[i]; // PRESENTING: only this thread changes it now
     pthread_mutex_lock(&g_held.mu);
@@ -1740,11 +1816,17 @@ static void present_held(int i, id<CAMetalDrawable> drawable) {
     const double waited = held_now() - h->since;
     pthread_mutex_unlock(&g_held.mu);
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
+    if (ps4_flip_trace_on())
+        fprintf(stderr, "[flip-trace] %.1f presenter takes held %d order %llu: waits for %llu, renderer at %llu, handed out %llu\n",
+                ps4_flip_trace_ms(), i, (unsigned long long)order, (unsigned long long)ready,
+                (unsigned long long)g_held.ev.signaledValue, (unsigned long long)atomic_load(&g_held.ev_value));
     [cb encodeWaitForEvent:g_held.ev value:ready]; // the renderer has written the frame
     const double min_duration = pace_frame(&stamp, g_held.ev, ready, drawable);
     present_encode(cb, tex, shot, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        (void)c;
+        if (ps4_flip_trace_on())
+            fprintf(stderr, "[flip-trace] %.1f presenter done with held %d order %llu (status %d)\n", ps4_flip_trace_ms(), i,
+                    (unsigned long long)order, (int)c.status);
         held_complete(i, order, 1); // the flip completes once its image is in the drawable
         held_free(i, order);
     }];
@@ -1896,6 +1978,20 @@ void ps4_metal_screen_release_held(void) {
     fprintf(stderr, "[metal-screen] renderer GPU work given up: %d held frames' flips completed\n", nd);
     for (int k = 0; k < nd; k++) dones[k].done(dones[k].arg, 0); // in order through the renderer's flip sequence
     for (int k = 0; k < nq; k++) held_finish_drop(drops[k]);
+}
+
+// debug: the held frames and the event values, for a stall report
+void ps4_metal_screen_debug_held(void) {
+    pthread_mutex_lock(&g_held.mu);
+    fprintf(stderr, "[metal-screen] held event at %llu, handed out %llu; slot event at %llu, handed out %llu\n",
+            (unsigned long long)(g_held.ev ? g_held.ev.signaledValue : 0), (unsigned long long)atomic_load(&g_held.ev_value),
+            (unsigned long long)(g_pr.ready ? g_pr.ready.signaledValue : 0), (unsigned long long)atomic_load(&g_pr.ready_value));
+    for (int k = 0; k < kHeldTextures; k++) {
+        const HeldFrame *h = &g_held.f[k];
+        fprintf(stderr, "[metal-screen]   held %d: state %d order %llu ready %llu completed %d, %.0f ms old\n", k, h->state,
+                (unsigned long long)h->order, (unsigned long long)h->ready, h->completed, (held_now() - h->since) * 1000.0);
+    }
+    pthread_mutex_unlock(&g_held.mu);
 }
 
 uint64_t ps4_metal_screen_held_drop_count(void) {

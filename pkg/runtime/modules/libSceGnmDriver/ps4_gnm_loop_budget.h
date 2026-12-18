@@ -9,14 +9,30 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 namespace ps4gnm {
 
-// shortcut: one fixed budget per invocation, far above what the shaders seen so far need; a title
-// that legitimately loops longer needs PS4_GNM_LOOP_BUDGET (0: no budget).
+// The budget of vertex stages, of helper functions and of work whose size is unknown (indirect
+// dispatches). PS4_GNM_LOOP_BUDGET=<n> gives every shader n instead (0: no budget).
 constexpr uint32_t kShaderLoopBudget = 1u << 16;
+
+// Fragment and compute entry points read their budget from [[buffer(kLoopBudgetSlot)]], set per
+// draw or dispatch so that all its invocations together get about kLoopBudgetPerWork iterations: a
+// full-screen pass whose loop count is garbage then ends in milliseconds (1080p x 65536 iterations
+// hung the GPU for 9 s), while a small pass keeps the long loops it legitimately runs (a 128x128
+// lookup table integrated over 4096 samples, a few threads counting visible samples).
+constexpr uint32_t kLoopBudgetSlot = 26;
+constexpr uint64_t kLoopBudgetPerWork = 1ull << 31;
+constexpr uint32_t kLoopBudgetMin = 1024;
+constexpr uint32_t kLoopBudgetMax = 1u << 22;
+
+inline uint32_t LoopBudgetFor(uint64_t invocations) {
+    if (!invocations) return kShaderLoopBudget;
+    return (uint32_t)std::clamp<uint64_t>(kLoopBudgetPerWork / invocations, kLoopBudgetMin, kLoopBudgetMax);
+}
 
 // msl (as SPIRV-Cross writes it: braces on their own lines) with the budget added to every loop.
 // log: also report an exhausted budget with os_log (compile with enableLogging). Loops with a
@@ -27,7 +43,8 @@ constexpr uint32_t kShaderLoopBudget = 1u << 16;
 // their back edge with the check: at the head, the check made Hogwarts Legacy's tile lighting three
 // times as slow. A `break` inside a switch would not leave the loop: such a loop is checked at its
 // head.
-inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool log, uint64_t id) {
+// per_draw: the entry point takes its budget from [[buffer(kLoopBudgetSlot)]] instead of `budget`.
+inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool log, uint64_t id, bool per_draw) {
     if (!budget) return msl;
     std::vector<std::string> lines;
     for (size_t at = 0; at < msl.size();) {
@@ -45,10 +62,16 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
     unsigned loops = 0; // numbered in source order, to name the one that ran out
     size_t function_open = 0; // the "{" in column 0 of the current top-level block
     bool declared[2] = {};
+    bool in_entry = false;
+    size_t entry_signature = 0; // its line, once the entry point reads the budget buffer
+    const auto is_entry = [](const std::string& l) {
+        return l.rfind("kernel ", 0) == 0 || l.rfind("fragment ", 0) == 0 || l.rfind("vertex ", 0) == 0;
+    };
     for (size_t i = 0; i + 1 < lines.size(); ++i) {
         if (lines[i] == "{") {
             function_open = i;
             declared[0] = declared[1] = false;
+            in_entry = per_draw && i > 0 && is_entry(lines[i - 1]);
             continue;
         }
         const std::string head = code(i);
@@ -65,8 +88,10 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
         }
         const std::string var = sync ? "ps4SyncBudget" : "ps4LoopBudget";
         if (!declared[sync]) {
-            add[function_open] += "    uint " + var + " = " + std::to_string(budget) + "u;\n";
+            const std::string init = in_entry ? "ps4LoopBudgetIn" : std::to_string(budget) + "u";
+            add[function_open] += "    uint " + var + " = " + init + ";\n";
             declared[sync] = true;
+            if (in_entry) entry_signature = function_open - 1;
         }
         const unsigned loop = loops++;
         std::string check = "if (" + var + " <= 1u) { ";
@@ -88,6 +113,22 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
         }
     }
     if (!loops) return msl;
+    if (entry_signature) {
+        std::string& sig = lines[entry_signature];
+        const size_t open = sig.find('(');
+        size_t close = std::string::npos;
+        for (size_t k = open, depth = 0; open != std::string::npos && k < sig.size(); ++k) {
+            if (sig[k] == '(') ++depth;
+            if (sig[k] == ')' && --depth == 0) {
+                close = k;
+                break;
+            }
+        }
+        if (close == std::string::npos) return AddLoopBudget(msl, budget, log, id, false);
+        const std::string param =
+            "constant uint& ps4LoopBudgetIn [[buffer(" + std::to_string(kLoopBudgetSlot) + ")]]";
+        sig.insert(close, close == open + 1 ? param : ", " + param);
+    }
     std::string out;
     out.reserve(msl.size() + 512);
     for (size_t i = 0; i < lines.size(); ++i) {

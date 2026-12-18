@@ -338,12 +338,15 @@ public:
     virtual void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,
                                      MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level,
                                      MTLOrigin origin) = 0;
-    // An RG32Uint or RGBA32Uint texel holds one 8- or 16-byte BC block; Metal cannot blit between their formats.
-    void CopyPackedMipLevel(id<MTLTexture> blocks, id<MTLBuffer> staging, id<MTLTexture> dst,
-                            uint32_t level, MTLSize size) {
-        const uint64_t row = blocks.width * (blocks.pixelFormat == MTLPixelFormatRG32Uint ? 8 : 16);
-        CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row);
-        CopyBufferToTexture(staging, 0, row, 0, size, dst, 0, level, MTLOriginMake(0, 0, 0));
+    // An RG32 or RGBA16 (RGBA32) integer texel holds one 8-byte (16-byte) BC block; Metal cannot blit
+    // between their formats.
+    void CopyPackedMipLevel(id<MTLTexture> blocks, uint32_t src_slice, id<MTLBuffer> staging, id<MTLTexture> dst,
+                            uint32_t dst_slice, uint32_t level, MTLSize size) {
+        const bool wide = blocks.pixelFormat == MTLPixelFormatRGBA32Uint || blocks.pixelFormat == MTLPixelFormatRGBA32Sint;
+        const MTLSize n = MTLSizeMake((size.width + 3) / 4, (size.height + 3) / 4, 1); // blocks may be larger
+        const uint64_t row = n.width * (wide ? 16 : 8);
+        CopyTextureToBuffer(blocks, n, staging, row, 0, src_slice);
+        CopyBufferToTexture(staging, 0, row, 0, size, dst, dst_slice, level, MTLOriginMake(0, 0, 0));
     }
 
     // ---- residency (thread-safe). Metal 3: bound resources are resident by themselves, these do

@@ -47,6 +47,9 @@ int ps4_vfs_open(const char *guest_path, int host_flags, mode_t mode);
 int ps4_vfs_close(int fd);
 ssize_t ps4_vfs_read(int fd, void *buf, size_t count);
 ssize_t ps4_vfs_pread(int fd, void *buf, size_t count, off_t offset);
+// Debug (PS4_IO_TRACE): logs reads that failed or returned less than asked before the end of the
+// file, and how many reads each API made. offset < 0: the file position.
+void ps4_vfs_note_read(const char *api, int fd, size_t want, ssize_t got, off_t offset);
 off_t ps4_vfs_lseek(int fd, off_t offset, int whence);
 int ps4_vfs_fstat(int fd, struct stat *st);
 int ps4_vfs_stat(const char *guest_path, struct stat *st);

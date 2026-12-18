@@ -5,7 +5,7 @@
 
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
-                          void (*on_done)(void *), void *arg);
+                          void (*on_done)(void *), void *arg, int gpu_flip);
 int ps4_gnm_read_display_cpu(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                              uint32_t tiling_mode, uint32_t pixel_format, uint8_t *out_bgra);
 // Wakes the command processor's wait thread (ps4_gnm_metal.mm); weak: not every test links it.
@@ -385,9 +385,20 @@ typedef struct PendingFlip {
     uint64_t *lock; // flip label set to 1 when the command processor reaches the flip, or NULL
 } PendingFlip;
 
+int ps4_flip_trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("PS4_FLIP_TRACE") != NULL;
+    return on;
+}
+
+double ps4_flip_trace_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
+
 // The command processor has reached a GPU flip: its buffer is locked until the next flip completes.
 static void lock_flip_label(void *arg) {
     const PendingFlip *pf = (const PendingFlip *)arg;
+    if (ps4_flip_trace_on())
+        fprintf(stderr, "[flip-trace] %.1f reached flip buf %d arg %lld lock %d\n", ps4_flip_trace_ms(), pf->bufferIndex,
+                (long long)pf->flipArg, pf->lock != NULL);
     if (pf->lock) __atomic_store_n(pf->lock, 1, __ATOMIC_RELEASE);
 }
 
@@ -405,6 +416,10 @@ static void finish_flip(const PendingFlip *pf) {
         vh->flipStatus.stime = get_fake_tsc();
         // the flip of the buffer flipped before this one is over: clear its label
         const int released = vh->labels && vh->prevIndex >= 0;
+        if (ps4_flip_trace_on())
+            fprintf(stderr, "[flip-trace] %.1f finished flip buf %d arg %lld, releases buf %d, pending %d\n",
+                    ps4_flip_trace_ms(), pf->bufferIndex, (long long)pf->flipArg, vh->prevIndex,
+                    (int)vh->flipStatus.numFlipPending);
         if (released) __atomic_store_n(&vh->labels[vh->prevIndex], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&vh->prevIndex, pf->bufferIndex, __ATOMIC_RELAXED);
         // a command processor waiting for that label continues now, not at its next poll
@@ -528,6 +543,9 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
     if (gpu_flip && bufferIndex >= 0 && flip_labels_locked(ctx, vh)) lock = &vh->labels[bufferIndex];
     vh->flipStatus.numFlipPending++;
     vh->flipStatus.numGpuFlipPending++;
+    if (ps4_flip_trace_on())
+        fprintf(stderr, "[flip-trace] %.1f submit flip buf %d arg %lld gpu %d mode %u, pending %d\n", ps4_flip_trace_ms(),
+                bufferIndex, (long long)flipArg, gpu_flip, flipMode, (int)vh->flipStatus.numFlipPending);
     vh->flipStatus.submit_tsc = sceKernelReadTsc();
     pthread_mutex_unlock(&vh->mutex);
     pthread_mutex_unlock(&g_video_table_mutex);
@@ -556,7 +574,7 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
         // GPU-rendered display buffer: present straight from the Metal render target.
         if (pf && ps4_gnm_metal_present(ctx, guest_buf_vaddr, (uint32_t)width, (uint32_t)height, pitch_px,
                                         (uint32_t)attr.tmode, (uint32_t)attr.format, lock_flip_label, complete_flip,
-                                        pf)) {
+                                        pf, gpu_flip)) {
             queued = 1;
         } else {
             // Otherwise detile the guest memory on the CPU.

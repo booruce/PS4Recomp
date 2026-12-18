@@ -404,12 +404,19 @@ bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out);
 // A store to mip level N of a chain: the renderer keeps every level as a GPU texture of its own at the
 // level's address. Turns `img` into the one-level image of its base level; other images stay as they are.
 void SelectMipLevel(ImageDesc* img);
+struct TexelAt {
+    uint32_t x, y;
+    uint64_t offset; // from the target's address
+};
 // Where a storage write to a linear image lands in guest memory, for the CPU to read it there
-// (exposure and occlusion readbacks). False for images that are tiled, multisampled, compressed,
-// 3D or views of a part of a surface.
+// (exposure and occlusion readbacks). A tiled image of at most kSmallStoreTexels texels gets the
+// guest offset of each texel instead (NHL 24's luminance results are 1x1 tiled images). False
+// for larger tiled images, multisampled, compressed, 3D or views of a part of a surface.
+constexpr uint32_t kSmallStoreTexels = 64;
 struct LinearStore {
     uint64_t address, row_bytes, slice_bytes;
     uint32_t width, height, slices;
+    std::vector<TexelAt> texels; // tiled: one copy per texel, row_bytes is the texel size
 };
 bool LinearStoreLayout(const ImageDesc& img, LinearStore* out);
 // Where the texels of a small color target lie in guest memory, for shaders that read them as a
@@ -417,10 +424,6 @@ bool LinearStoreLayout(const ImageDesc& img, LinearStore* out);
 // than this copies one by one, multisampled, layered or ones whose texture holds other bytes.
 struct ColorTarget;
 constexpr uint32_t kSmallTargetTexels = 64;
-struct TexelAt {
-    uint32_t x, y;
-    uint64_t offset; // from the target's address
-};
 bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height, std::vector<TexelAt>* out);
 // T#s DecodeImage found valid but no Metal texture can be made of (decoded as invalid: a null
 // binding). The unused entries of T# tables decode to such T#s.
@@ -1024,6 +1027,9 @@ public:
     // renderer calls SetUse at each commit with the number of the command buffer that work
     // encoded from now on belongs to.
     void SetUse(uint64_t seq, uint64_t now_ns);
+    // The renderer's count of completed command buffers (SetUse numbers): a sampled texture that
+    // pending work still reads gets new contents in a new texture, not written over.
+    void SetCompletedSource(const std::atomic<uint64_t>* completed) { completed_src_ = completed; }
     // Every texture the cache creates (created) and every one it lets go (released: entry deleted,
     // texture replaced, alias copy replaced, the cache destroyed), for the Metal 4 backend's
     // residency sets. Views are not reported (a view counts as its parent texture). Set once,
@@ -1183,6 +1189,8 @@ private:
     void SupersededLocked(std::vector<Entry*>* v, std::vector<char>* sup) const;
     // last use stamped on lookups (SetUse); before the first commit, command buffer 1
     std::atomic<uint64_t> use_seq_{1}, use_ns_{0};
+    const std::atomic<uint64_t>* completed_src_ = nullptr;
+    bool ReplaceInUseTextureLocked(Entry* e);
     // EvictSampled / SupersededLocked scratch, kept to avoid allocations per pass
     std::vector<ps4_texcache_item> evict_items_;
     std::vector<std::unordered_multimap<uint64_t, Entry*>::iterator> evict_its_;

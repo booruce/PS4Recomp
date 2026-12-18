@@ -80,6 +80,7 @@ uint64_t recomp_vm_alloc_named(GuestContext *ctx, size_t size, int prot, int fla
 uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size, size_t alignment, int prot, int flags, const char *name);
 uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr, size_t size, int prot, int flags, const char *name);
 int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size);
+int recomp_vm_free_for_replace(GuestContext *ctx, uint64_t addr, size_t size);
 bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at);
 int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed);
 GuestVMExtent *recomp_vm_find(GuestContext *ctx, uint64_t addr);

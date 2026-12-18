@@ -151,10 +151,10 @@ int32_t sceSystemServicePowerTick(void) {
     return 0;
 }
 
+// No HDR calibration to report: the caller's values stay as they are, as in shadPS4. The struct
+// is 12 bytes; clearing 32 overwrote the caller's next 20 bytes.
 int32_t sceSystemServiceGetHdrToneMapLuminance(void *luminance) {
-    if (luminance) {
-        memset(luminance, 0, 32);
-    }
+    (void)luminance;
     return 0;
 }
 

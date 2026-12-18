@@ -441,18 +441,24 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
         // recomp_vm_free takes g_direct_mutex (ps4_direct_mem_on_unmap), so drop it, free the
         // range and map again once; MAP_NO_OVERWRITE on the retry keeps it from looping.
         pthread_mutex_unlock(&g_direct_mutex);
-        if (recomp_vm_free(ctx, (uint64_t)*addrInOut, aligned_len) != 0) return 0x8002000c;
+        if (recomp_vm_free_for_replace(ctx, (uint64_t)*addrInOut, aligned_len) != 0) return 0x8002000c;
         return sceKernelMapDirectMemory(ctx, addrInOut, length, prot, flags | 0x80, physAddr, alignment);
     }
 
     if (vaddr == (uint64_t)-1) {
-        fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! len=%zu align=%zu\n", aligned_len, alignment);
+        fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! in=%p len=%zu align=%zu flags=0x%x\n",
+                *addrInOut, aligned_len, alignment, flags);
         pthread_mutex_unlock(&g_direct_mutex);
         return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM
     }
 
     found->mapped_guest_vaddr = vaddr;
     *addrInOut = (void *)vaddr;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("PS4_MEM_TRACE") != NULL; // debug
+    if (trace)
+        fprintf(stderr, "[mem-trace] map va 0x%llx phys 0x%llx len 0x%zx flags 0x%x\n", (unsigned long long)vaddr,
+                (unsigned long long)physAddr, length, flags);
     if (dm_alias(ctx, vaddr, (uint64_t)physAddr, (length + 0x3fffULL) & ~0x3fffULL) != 0 && g_phys_base) {
         fprintf(stderr, "[ps4-mem] WARNING: direct mapping 0x%llx (phys 0x%llx) is not physically aliased\n",
                 (unsigned long long)vaddr, (unsigned long long)physAddr);
@@ -590,7 +596,7 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t 
         uint64_t req_vaddr = (uint64_t)*addrInOut;
         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
         if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
-            recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
+            recomp_vm_free_for_replace(ctx, req_vaddr, aligned_len) == 0) {
             // MAP_FIXED without MAP_NO_OVERWRITE replaces what is mapped there, as on the console.
             vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
         }
@@ -635,7 +641,7 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
         // MAP_FIXED (0x10) without MAP_NO_OVERWRITE (0x80) replaces whatever is mapped there, as
         // mmap does on the console: a game may reserve a range again over its own mappings.
         if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
-            recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
+            recomp_vm_free_for_replace(ctx, req_vaddr, aligned_len) == 0) {
             vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, PROT_NONE, flags, "reserved");
         }
     }

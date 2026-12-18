@@ -17,6 +17,7 @@
 #include <dispatch/dispatch.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <set>
 #include <mach/mach_vm.h>
 #endif
 #include "ps4_gnm_resources.h"
@@ -3083,6 +3084,7 @@ struct TextureCache::Entry {
     // compared every kPageCheckEpochs submissions (PageUnchangedLocked), so that a CPU write the
     // samples miss is found after at most pages * kPageCheckEpochs submissions.
     std::vector<uint64_t> page_hashes;
+    uint64_t diag_sparse = 0; // PS4_GNM_DIAG_TEX_MISSED
     size_t page_next = 0;
     uint64_t page_epoch = 0;
     bool readable_known = false;
@@ -3103,6 +3105,8 @@ struct TextureCache::Entry {
     uint64_t gpu_upload_epoch = 0; // sampled: contents copied on the GPU after writes < this epoch
     uint64_t alloc_bytes = 0;      // tex.allocatedSize, as counted in MemStats
     mutable uint64_t last_seq = 0, last_ns = 0; // last use (SetUse values at the last lookup)
+    uint64_t upload_digest = 0; // sampled: guest digest the texture was last written from by the CPU
+    bool upload_digest_valid = false;
     // GPU-owned: the last write whose guest byte range is known exactly (NoteExactWrite, or a
     // compute copy's destination): its command buffer and the range. Other writes (draws, storage
     // images) only count as uses: which bytes they touch is not known.
@@ -3490,6 +3494,13 @@ static uint64_t ReadablePrefixBytes(const uint8_t* p, uint64_t max_len) {
 
 constexpr uint64_t kDigestPage = 4096;
 constexpr uint64_t kPageCheckEpochs = 32;
+// Uncompressed surfaces of one level up to this size are digested whole: the guest's CPU draws into
+// them while they are in use (glyph caches), in places samples miss.
+constexpr uint64_t kWholeDigestBytes = 1u << 20;
+
+static bool DigestsWhole(bool is_block, uint32_t levels, uint64_t bytes) {
+    return !is_block && levels == 1 && bytes <= kWholeDigestBytes;
+}
 
 // Eight independent lanes: in one chain each word waits for the one before it, which made hashing
 // what a frame uploads (30 MB in the menu of Uncharted: The Nathan Drake Collection) most of the encoder thread.
@@ -3523,7 +3534,8 @@ void TextureCache::HashPagesLocked(Entry* e) {
     // compared.
     const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
                         e->surf.tile_mode == TileMode::DisplayLinearGeneral;
-    const uint64_t n = e->cpu_digest_valid && !linear ? e->readable_bytes : 0;
+    const uint64_t n = e->cpu_digest_valid && !linear && !DigestsWhole(e->surf.is_block, e->levels, e->readable_bytes)
+                           ? e->readable_bytes : 0;
     e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
     for (size_t k = 0; k < e->page_hashes.size(); ++k)
         e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
@@ -3561,6 +3573,12 @@ bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
         v ^= v >> 33;
         return (h ^ v) * 0x9e3779b97f4a7c15ULL;
     };
+    static const bool diag = getenv("PS4_GNM_DIAG_TEX_MISSED") != nullptr;
+    const bool whole = n > 4096 && DigestsWhole(e->surf.is_block, e->levels, n);
+    if (whole && !diag) {
+        *out = HashGuestPage(p, n);
+        return true;
+    }
     uint64_t h = n ^ 0x517cc1b727220a95ULL;
     const bool full_scan = (n <= 4096);
     if (full_scan) {
@@ -3591,7 +3609,53 @@ bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
         memcpy(&last, p + n - 8, 8);
         h = mix64(h, last);
     }
+    if (whole) { // debug: changes the samples alone would have missed
+        *out = HashGuestPage(p, n);
+        static uint64_t changed, missed;
+        if (e->cpu_digest_valid && *out != e->cpu_digest) {
+            ++changed;
+            if (h == e->diag_sparse && (++missed <= 20 || missed % 100 == 0))
+                fprintf(stderr, "[gnm-diag] texture 0x%llx %ux%u fmt %u changed where the samples do not look (%llu of %llu changes)\n",
+                        (unsigned long long)e->address, e->width, e->height, e->mtl_format, (unsigned long long)missed,
+                        (unsigned long long)changed);
+            else if (changed % 25 == 0)
+                fprintf(stderr, "[gnm-diag] %llu texture changes found, %llu where the samples do not look\n",
+                        (unsigned long long)changed, (unsigned long long)missed);
+        }
+        e->diag_sparse = h;
+        return true;
+    }
     *out = h;
+    return true;
+}
+
+// Work already encoded reads a sampled texture as it was when encoded, as the GPU reads guest memory
+// when it runs: new contents for a texture such work still uses go to a new texture.
+bool TextureCache::ReplaceInUseTextureLocked(Entry* e) {
+    id<MTLTexture> old = e->tex;
+    if (!old || old.parentTexture || e->alias || e->volume || e->color_twin) return false;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+    td.textureType = old.textureType;
+    td.pixelFormat = old.pixelFormat;
+    td.width = old.width;
+    td.height = old.height;
+    td.depth = old.depth;
+    td.mipmapLevelCount = old.mipmapLevelCount;
+    td.arrayLength = old.arrayLength;
+    td.sampleCount = old.sampleCount;
+    td.usage = old.usage;
+    td.storageMode = old.storageMode;
+    td.cpuCacheMode = old.cpuCacheMode;
+    td.hazardTrackingMode = old.hazardTrackingMode;
+    td.swizzle = old.swizzle;
+    id<MTLTexture> t = NewTextureLocked(td);
+    if (!t) return false;
+    ReleaseTextureLocked(old);
+    RetireLocked(old);
+    TrackLocked(e, -1);
+    e->tex = t;
+    e->alloc_bytes = (uint64_t)t.allocatedSize;
+    TrackLocked(e, +1);
     return true;
 }
 
@@ -3644,6 +3708,18 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
             return true;
         }
     }
+    // The digest is taken before the bytes are read: a write during the copy then differs from it and
+    // the next check uploads again.
+    uint64_t digest = 0;
+    e->cpu_digest_valid = false;
+    const bool digest_valid = e->kind == Entry::Sampled && ComputeGuestDigestLocked(e, &digest);
+    e->cpu_digest = digest;
+    e->cpu_digest_valid = digest_valid;
+    HashPagesLocked(e);
+    e->cpu_digest_valid = false; // until the upload is complete
+    if (e->kind == Entry::Sampled && !(digest_valid && e->upload_digest_valid && digest == e->upload_digest) &&
+        completed_src_ && e->last_seq > completed_src_->load(std::memory_order_acquire))
+        ReplaceInUseTextureLocked(e);
     const size_t upload_size = e->layout.total_size;
     const uint8_t* upload = mem_base_ + e->address;
     std::vector<uint8_t> lin;
@@ -3760,10 +3836,16 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
     stats.uploads++;
     stats.upload_bytes += e->layout.total_size;
     e->dirty = false;
+    e->upload_digest = digest;
+    e->upload_digest_valid = digest_valid && complete;
     if (e->kind == Entry::Sampled && complete) {
-        e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
-        HashPagesLocked(e);
+        e->cpu_digest_valid = digest_valid;
         e->cpu_check_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
+        static const bool diag = getenv("PS4_GNM_DIAG_TEX_MISSED") != nullptr;
+        if (diag && DigestsWhole(e->surf.is_block, e->levels, e->readable_bytes) &&
+            HashGuestPage(mem_base_ + e->address, e->readable_bytes) != digest && e->readable_bytes > kDigestPage)
+            fprintf(stderr, "[gnm-diag] texture 0x%llx %ux%u fmt %u written during its upload\n",
+                    (unsigned long long)e->address, e->width, e->height, e->mtl_format);
     } else {
         e->cpu_digest_valid = false;
     }
@@ -4298,6 +4380,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         up->block_width = pf.block_width ? pf.block_width : 1;
         up->block_height = pf.block_height ? pf.block_height : 1;
         e->dirty = false;
+        e->upload_digest_valid = false;
         e->gpu_upload_epoch = gpu_epochs[1];
         stats.uploads++;
         stats.upload_bytes += e->layout.total_size;
@@ -4427,6 +4510,21 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     return e->tex;
 }
 
+// debug: PS4_GNM_DIAG_TARGET_RANGE=<lo>-<hi> (hex) logs new GPU-owned surfaces starting in that range
+static void DiagNewSurface(const char* what, uint64_t address, uint32_t fmt, uint32_t w, uint32_t h, uint32_t layers) {
+    static uint64_t lo = 0, hi = 0;
+    static const bool on = [] {
+        const char* v = getenv("PS4_GNM_DIAG_TARGET_RANGE");
+        if (!v) return false;
+        char* e = nullptr;
+        lo = strtoull(v, &e, 16);
+        hi = e && *e == '-' ? strtoull(e + 1, nullptr, 16) : lo + 1;
+        return true;
+    }();
+    if (on && address >= lo && address < hi)
+        fprintf(stderr, "[gnm-diag] new %s at 0x%llx: MTLPixelFormat %u %ux%u, %u layers\n", what, (unsigned long long)address, fmt, w, h, layers);
+}
+
 id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_from_guest, bool written,
                                             bool guest_write_pending, id<MTLTexture>* grown_from) {
     if (grown_from) *grown_from = nil;
@@ -4500,6 +4598,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
             return TouchLocked(e), attachment;
         }
     }
+    DiagNewSurface("color target", cb.address, cb.mtl_format, w, h, layers);
     Entry* e = new Entry();
     e->kind = Entry::Color;
     e->address = cb.address;
@@ -4770,24 +4869,46 @@ uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTextu
     return levels;
 }
 
+// An integer format whose texel has the size of a BC block: compute shaders store compressed
+// texture data through such views, one block per texel.
+static bool HoldsBcBlocks(uint32_t mtl_format, uint32_t block_bytes) {
+    switch ((MTLPixelFormat)mtl_format) {
+    case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint: return block_bytes == 8;
+    case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: return block_bytes == 16;
+    default: return false;
+    }
+}
+
 uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                             uint64_t* addrs) const {
-    if (!img.pixel.compressed || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) || img.mtl_texture_type != MTLTextureType2D ||
-        img.num_samples != 1 || (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin) || !HintNear(img.address, 1))
+    const bool array = img.mtl_texture_type == MTLTextureType2DArray;
+    if (!img.pixel.compressed || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) ||
+        (img.mtl_texture_type != MTLTextureType2D && !array) || img.num_samples != 1 || (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin) || !HintNear(img.address, 1))
         return 0;
     TimedLock lk(mutex_);
     const auto latest = [&](uint64_t address) {
         return LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
     };
-    const auto format = img.pixel.bytes_per_block == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA32Uint;
+    const uint32_t block_bytes = img.pixel.bytes_per_block;
     const Entry* base = latest(img.address);
-    if (!base || base->mtl_format != format || !base->write_order) return 0;
+    if (!base || !HoldsBcBlocks(base->mtl_format, block_bytes) || !base->write_order) return 0;
     // The Neo alternate layout and bank swizzle affect macro tiles, not Thin1DThin.
     const SurfaceDesc sd = img.ToSurfaceDesc();
     SurfaceLayout layout{};
-    if (sd.layers != 1 || !ComputeSurfaceLayout(sd, &layout) ||
+    if ((sd.layers != 1 && !array) || !ComputeSurfaceLayout(sd, &layout) ||
         layout.num_mips > MaxMips(img.width, img.height, 1))
         return 0;
+    const uint32_t last_layer =
+        array ? std::min(std::max(img.last_array, img.base_array), std::max(1u, img.num_layers) - 1) : 0;
+    // The surface holds the level's blocks in every layer the image sees. It can be larger: levels
+    // below 4x4 texels are stored through views of 4x4 texels, of which the level is the first one.
+    const auto holds_level = [&](const Entry* e, uint32_t m) {
+        return e && e->write_order && HoldsBcBlocks(e->mtl_format, block_bytes) && e->samples == 1 &&
+               (e->tex_type == MTLTextureType2D || (array && e->tex_type == MTLTextureType2DArray)) &&
+               e->layers > last_layer && e->width >= (std::max(1u, img.width >> m) + 3) / 4 &&
+               e->height >= (std::max(1u, img.height >> m) + 3) / 4;
+    };
     // Macro-tiled targets are already linearized by Metal. Use the matching leading
     // levels and let the sampler clamp to the last available mip for small tails.
     if (img.tile_mode == TileMode::Thin2DThin) {
@@ -4795,9 +4916,8 @@ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MT
         for (; n < layout.num_mips && n < kMaxMips; ++n) {
             const uint64_t addr = img.address + layout.mips[n].offset;
             const Entry* e = latest(addr);
-            if (!e || e->mtl_format != format || !e->write_order || e->tex_type != MTLTextureType2D ||
-                e->samples != 1 || e->width != (std::max(1u,img.width >> n)+3)/4 ||
-                e->height != (std::max(1u,img.height >> n)+3)/4) break;
+            if (!holds_level(e, n) || e->width != (std::max(1u, img.width >> n) + 3) / 4 ||
+                e->height != (std::max(1u, img.height >> n) + 3) / 4) break;
             TouchLocked(e);
             srcs[n] = e->tex;
             if (addrs) addrs[n] = addr;
@@ -4808,13 +4928,10 @@ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MT
         const uint64_t addr = img.address + layout.mips[m].offset;
         const Entry* e = m == 0 ? base : latest(addr);
         const MipLayout& level = layout.mips[m];
-        if (!e || !e->write_order || e->mtl_format != format ||
-            e->tex_type != MTLTextureType2D || e->samples != 1 || e->levels != 1 ||
-            e->width != (std::max(1u, img.width >> m) + 3) / 4 ||
-            e->height != (std::max(1u, img.height >> m) + 3) / 4 ||
+        if (!holds_level(e, m) || e->levels != 1 ||
             e->surf.tile_mode != sd.tile_mode || !(e->cb_swizzle == CompMapping{}) ||
             e->layout.mips[0].pitch != level.pitch ||
-            e->layout.mips[0].height != level.height || e->size != level.size)
+            e->layout.mips[0].height != level.height || (array ? e->size > level.size : e->size != level.size))
             return 0;
         TouchLocked(e);
         srcs[m] = e->tex;
@@ -5383,12 +5500,28 @@ TextureCache::GuestNewerStats TextureCache::GetGuestNewerStats() const {
 bool LinearStoreLayout(const ImageDesc& img, LinearStore* out) {
     if (!img.valid || !img.address || img.pixel.compressed || img.num_samples != 1 || img.num_levels != 1 ||
         img.base_level || img.base_array ||
-        (img.tile_mode != TileMode::DisplayLinearAligned && img.tile_mode != TileMode::DisplayLinearGeneral) ||
         (img.mtl_texture_type != MTLTextureType2D && img.mtl_texture_type != MTLTextureType2DArray))
         return false;
+    const bool linear = img.tile_mode == TileMode::DisplayLinearAligned || img.tile_mode == TileMode::DisplayLinearGeneral;
+    const bool small = img.mtl_texture_type == MTLTextureType2D && !img.pixel.swap_rb &&
+                       (uint64_t)img.width * img.height <= kSmallStoreTexels;
+    if (!linear && !small) return false;
     const SurfaceDesc sd = img.ToSurfaceDesc();
     SurfaceLayout layout;
     if (sd.bpp != img.pixel.bytes_per_block * 8u || !ComputeSurfaceLayout(sd, &layout)) return false;
+    out->texels.clear();
+    if (!linear) {
+        out->address = img.address;
+        out->row_bytes = img.pixel.bytes_per_block;
+        out->slice_bytes = layout.mips[0].size;
+        out->width = img.width;
+        out->height = img.height;
+        out->slices = 1;
+        for (uint32_t y = 0; y < img.height; ++y)
+            for (uint32_t x = 0; x < img.width; ++x)
+                out->texels.push_back({x, y, TiledElementOffset(sd, layout, 0, x, y, 0)});
+        return true;
+    }
     const MipLayout& m = layout.mips[0];
     out->address = img.address;
     out->row_bytes = (uint64_t)m.pitch * img.pixel.bytes_per_block;
@@ -5463,6 +5596,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
             return TouchLocked(e), e->alias;
         }
     }
+    DiagNewSurface("storage image", img.address, img.pixel.mtl_format, width, height, layers);
     Entry* e = new Entry();
     e->kind = Entry::Color;
     e->address = img.address;
@@ -5613,3 +5747,60 @@ bool TextureCache::ReadDisplayBufferBGRA8(uint64_t address, uint32_t width, uint
 }
 
 } // namespace ps4gnm
+
+
+// debug: runs of at least min_run dwords in readable guest memory [lo, hi) that look like crowd
+// atlas cell words (index | columns << 8 | rows << 16, 1..16 columns and rows); printed to stderr.
+extern "C" void ps4gnm_ScanCellWords(uint8_t* mem_base, uint64_t lo, uint64_t hi, uint32_t min_run) {
+    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)(mem_base + lo);
+    const mach_vm_address_t end = (mach_vm_address_t)(uintptr_t)(mem_base + hi);
+    int found = 0;
+    while (addr < end && found < 50) {
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+                           &obj) != KERN_SUCCESS || addr >= end)
+            break;
+        if ((info.protection & VM_PROT_READ) && getenv("PS4_GNM_SCAN_IDS")) {
+            // runs of 16-bit values 1..17519 with many distinct values (a per-instance id table)
+            const uint16_t* h = (const uint16_t*)(uintptr_t)addr;
+            const uint64_t n = std::min<uint64_t>(size, end - addr) / 2;
+            uint64_t run = 0;
+            for (uint64_t i = 0; i <= n; ++i) {
+                if (i < n && h[i] >= 1 && h[i] < 17520) { ++run; continue; }
+                if (run >= 4096 && found < 50) {
+                    const uint16_t* r0 = h + i - run;
+                    std::set<uint16_t> distinct(r0, r0 + std::min<uint64_t>(run, 4096));
+                    if (distinct.size() >= 256) {
+                        fprintf(stderr, "[gnm-scan] %llu id-like u16 at 0x%llx (%zu distinct in the first 4096): %u %u %u %u %u %u\n",
+                                (unsigned long long)run, (unsigned long long)((const uint8_t*)r0 - mem_base), distinct.size(),
+                                r0[0], r0[1], r0[2], r0[3], r0[4], r0[5]);
+                        ++found;
+                    }
+                }
+                run = 0;
+            }
+        }
+        if (info.protection & VM_PROT_READ) {
+            const uint32_t* w = (const uint32_t*)(uintptr_t)addr;
+            const uint64_t n = std::min<uint64_t>(size, end - addr) / 4;
+            uint64_t run = 0;
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint32_t v = w[i], c = (v >> 8) & 255, r = (v >> 16) & 255;
+                const bool ok = (v >> 24) == 0 && c >= 1 && c <= 16 && r >= 1 && r <= 16 && (v & 255) < c * r && (c * r) > 1;
+                if (ok) { ++run; continue; }
+                if (run >= min_run && found < 50) {
+                    const uint64_t at = (uint64_t)((const uint8_t*)(w + i - run) - mem_base);
+                    fprintf(stderr, "[gnm-scan] %llu cell-like words at 0x%llx: %08x %08x %08x %08x\n", (unsigned long long)run,
+                            (unsigned long long)at, w[i - run], w[i - run + 1], w[i - run + 2], w[i - run + 3]);
+                    ++found;
+                }
+                run = 0;
+            }
+        }
+        addr += size;
+    }
+    fprintf(stderr, "[gnm-scan] done (%d runs)\n", found);
+}

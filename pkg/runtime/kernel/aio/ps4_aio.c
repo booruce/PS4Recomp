@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ps4_aio.h"
+#include "../vfs/ps4_vfs.h"
 #include "recomp_runtime.h"
 #include <errno.h>
 #include <pthread.h>
@@ -350,6 +351,7 @@ static void execute_read_request(GuestContext *ctx, const OrbisKernelAioRWReques
     off_t offset = (off_t)req->offset;
 
     ssize_t ret = pread(fd, buf, nbyte, offset);
+    ps4_vfs_note_read("aio", fd, nbyte, ret, offset);
 
     if (req->result) {
         OrbisKernelAioResult *res = (OrbisKernelAioResult *)(ctx->mem_base + req->result);

@@ -797,6 +797,46 @@ ssize_t ps4_vfs_read(int fd, void *buf, size_t count) {
   return read(fd, buf, count);
 }
 
+void ps4_vfs_note_read(const char *api, int fd, size_t want, ssize_t got, off_t offset) {
+  static int on = -1;
+  if (on < 0) on = getenv("PS4_IO_TRACE") != NULL;
+  if (!on) return;
+  static _Atomic unsigned long calls, logged, bytes, per_api[8];
+  static const char *apis[8];
+  int k = 0;
+  while (k < 7 && apis[k] && strcmp(apis[k], api)) k++;
+  if (!apis[k]) apis[k] = api;
+  per_api[k]++;
+  if (got > 0) bytes += (unsigned long)got;
+  const unsigned long n = ++calls;
+  if (n <= 40) {
+    char p0[1024] = "?";
+#ifdef F_GETPATH
+    if (!ps4_vfs_is_virtual_fd(fd)) fcntl(fd, F_GETPATH, p0);
+#endif
+    fprintf(stderr, "[io-trace] #%lu %s fd %d want %zu got %zd offset %lld %s\n", n, api, fd, want, got,
+            (long long)offset, p0);
+  }
+  if (n % 500 == 0) {
+    fprintf(stderr, "[io-trace] %lu reads, %lu MB:", n, bytes >> 20);
+    for (int i = 0; i < 8 && apis[i]; i++) fprintf(stderr, " %s %lu", apis[i], per_api[i]);
+    fprintf(stderr, "\n");
+  }
+  if (got >= 0 && (size_t)got == want) return;
+  if (got >= 0 && !ps4_vfs_is_virtual_fd(fd)) {
+    struct stat st;
+    const off_t pos = offset >= 0 ? offset : lseek(fd, 0, SEEK_CUR) - got;
+    if (fstat(fd, &st) == 0 && pos + got >= st.st_size) return; // read up to the end of the file
+  }
+  if (++logged > 400) return;
+  char path[1024] = "?";
+#ifdef F_GETPATH
+  if (!ps4_vfs_is_virtual_fd(fd)) fcntl(fd, F_GETPATH, path);
+#endif
+  fprintf(stderr, "[io-trace] %s fd %d want %zu got %zd (errno %d) offset %lld %s\n", api, fd, want, got,
+          got < 0 ? errno : 0, (long long)offset, path);
+}
+
 ssize_t ps4_vfs_pread(int fd, void *buf, size_t count, off_t offset) {
   if (ps4_vfs_is_virtual_fd(fd)) {
     int slot = fd - PS4_VFS_VIRTUAL_FD_BASE;

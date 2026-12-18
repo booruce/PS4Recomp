@@ -47,10 +47,12 @@ void ps4_gnm_metal_reset_compute_queue(uint32_t queue_slot);
 // thread, possibly before this function returns), in order with the GPU fences, and before it
 // on_reached(arg) (if non-NULL) runs when the command processor reaches the flip: after the
 // command buffers submitted before it, also when they wait (WAIT_REG_MEM) behind other work.
+// gpu_flip 0 (sceVideoOutSubmitFlip) is a flip of the CPU: it is not behind the queued graphics
+// work, which may itself wait for it (sceGnmInsertWaitFlipDone), and is presented at once.
 // On 0 on_done does not run; on_reached may have.
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
-                          void (*on_done)(void *), void *arg);
+                          void (*on_done)(void *), void *arg, int gpu_flip);
 
 // A flip completed and cleared a VideoOut flip label (ps4_videoout.c): wakes the command
 // processor's wait thread so a graphics queue suspended at sceGnmInsertWaitFlipDone continues at

@@ -1645,7 +1645,55 @@ int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, 
 //  3. (locked) mark the ranges free and merge neighbours.
 // Returns 0, or -1 for bad arguments or when memory for the bookkeeping is unavailable (the
 // extents are then unchanged apart from harmless splits).
-int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
+static bool vm_split_any_extent_at(GuestContext *proc, uint64_t at) {
+  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+    if (at <= e->addr || at >= e->addr + e->size)
+      continue;
+    GuestVMExtent *tail = (GuestVMExtent *)calloc(1, sizeof(*tail));
+    if (!tail)
+      return false;
+    *tail = *e;
+    tail->addr = at;
+    tail->size = e->addr + e->size - at;
+    tail->prev = e;
+    e->size = at - e->addr;
+    e->next = tail;
+    if (tail->next)
+      tail->next->prev = tail;
+    return true;
+  }
+  return true;
+}
+
+// Every extent in [start, end) becomes part of one reservation. Caller holds vm_mutex and has split
+// the extents at start and end.
+static void vm_hold_range(GuestContext *proc, uint64_t start, uint64_t end) {
+  GuestVMExtent *first = NULL;
+  for (GuestVMExtent *e = proc->vm_extents; e;) {
+    GuestVMExtent *next = e->next;
+    if (e->addr >= start && e->addr + e->size <= end) {
+      e->is_free = false;
+      e->is_reserved = true;
+      e->prot = PROT_NONE;
+      e->flags = 0;
+      e->mtype = 0;
+      strncpy(e->name, "reserved", sizeof(e->name) - 1);
+      e->name[sizeof(e->name) - 1] = '\0';
+      if (first && first->addr + first->size == e->addr) {
+        first->size += e->size;
+        first->next = e->next;
+        if (e->next)
+          e->next->prev = first;
+        free(e);
+      } else {
+        first = e;
+      }
+    }
+    e = next;
+  }
+}
+
+static int vm_release(GuestContext *ctx, uint64_t addr, size_t size, bool hold) {
   if (!ctx || addr == 0 || size == 0)
     return -1;
   GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
@@ -1655,7 +1703,9 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
     return -1;
 
   pthread_mutex_lock(&proc->vm_mutex);
-  if (!recomp_vm_split_extent_at(proc, start) || !recomp_vm_split_extent_at(proc, end)) {
+  const bool split = hold ? vm_split_any_extent_at(proc, start) && vm_split_any_extent_at(proc, end)
+                          : recomp_vm_split_extent_at(proc, start) && recomp_vm_split_extent_at(proc, end);
+  if (!split) {
     pthread_mutex_unlock(&proc->vm_mutex);
     return -1;
   }
@@ -1681,6 +1731,10 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
       ranges[k].size = e->size;
       k++;
     }
+  if (hold) {
+    vm_hold_range(proc, start, end);
+    recomp_vm_note_change();
+  }
   pthread_mutex_unlock(&proc->vm_mutex);
 
   for (size_t i = 0; i < k; i++) {
@@ -1692,6 +1746,10 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
     }
   }
 
+  if (hold) {
+    free(ranges);
+    return 0;
+  }
   pthread_mutex_lock(&proc->vm_mutex);
   for (size_t i = 0; i < k; i++)
     for (GuestVMExtent *e = proc->vm_extents; e; e = e->next)
@@ -1705,6 +1763,14 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
   pthread_mutex_unlock(&proc->vm_mutex);
   free(ranges);
   return 0;
+}
+
+int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) { return vm_release(ctx, addr, size, false); }
+
+// Unmaps [addr, addr + size) for a MAP_FIXED request that replaces it: the range stays reserved, so
+// no other thread's allocation can land there before the caller maps it again.
+int recomp_vm_free_for_replace(GuestContext *ctx, uint64_t addr, size_t size) {
+  return vm_release(ctx, addr, size, true);
 }
 
 // A thread context whose stack is either allocated here (user_stack == 0: stack_size bytes

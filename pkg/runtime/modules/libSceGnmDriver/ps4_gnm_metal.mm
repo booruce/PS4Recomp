@@ -605,6 +605,13 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
     uint32_t cmd = p[5];
     uint32_t n = cmd & 0x1FFFFF;
     bool sas = (cmd >> 26) & 1, das = (cmd >> 27) & 1;
+    if (static const char *range = getenv("PS4_GNM_DIAG_TARGET_RANGE"); range) { // debug
+        char *e = nullptr;
+        const uint64_t lo = strtoull(range, &e, 16), hi = e && *e == '-' ? strtoull(e + 1, nullptr, 16) : lo + 1;
+        if (dst_sel != 1 && dst < hi && dst + n > lo && n >= 256)
+            fprintf(stderr, "[gnm-diag] DMA_DATA dst 0x%llx n %u src_sel %u src 0x%llx sas %d das %d\n",
+                    (unsigned long long)dst, n, src_sel, (unsigned long long)src, (int)sas, (int)das);
+    }
     if (n == 0 || p[3] == 0x3022C || das || sas) return;
     uint8_t *gds = ps4draw::Gds();
     bool dst_gds = dst_sel == 1;
@@ -1492,6 +1499,10 @@ static constexpr uint64_t kGfxWaitLimitMs = 50;
 // queued flip can release the label) is given up.
 static constexpr uint64_t kFlipWaitLimitMs = 2000;
 
+extern "C" int ps4_flip_trace_on(void);
+extern "C" double ps4_flip_trace_ms(void);
+extern "C" void ps4_gnm_report_indirect(const char* why);
+
 // The guest address a WAIT_REG_MEM packet (header at words[0]) polls in memory; 0 for a register.
 static uint64_t WaitPollAddress(const uint32_t *words) {
     const uint32_t *p = words + 1;
@@ -1510,6 +1521,7 @@ static void RunGfxQueue(bool force) {
             g_gfx.cur_sub = g_gfx.pending.front();
             g_gfx.pending.pop_front();
             if (g_gfx.cur_sub.present) {
+                if (ps4_flip_trace_on()) fprintf(stderr, "[flip-trace] %.1f queued present runs\n", ps4_flip_trace_ms());
                 g_gfx.cur_sub.present();
                 continue;
             }
@@ -1542,6 +1554,13 @@ static void RunGfxQueue(bool force) {
                 g_gfx.flip_wait = ps4_videoout_is_flip_label(WaitPollAddress(&wf.words[wf.pc]));
                 // Stored for every new suspension: a resume after a release does not clear it.
                 g_flip_wait_suspended.store(g_gfx.flip_wait, std::memory_order_release);
+                if (ps4_flip_trace_on()) {
+                    int32_t handle = -1, index = -1, prev = -1;
+                    ps4_videoout_flip_label_info(WaitPollAddress(&wf.words[wf.pc]), &handle, &index, &prev);
+                    fprintf(stderr, "[flip-trace] %.1f gfx queue waits: %s buf %d (last flipped %d), %zu submissions queued\n",
+                            ps4_flip_trace_ms(), g_gfx.flip_wait ? "flip label" : "other", index, prev,
+                            g_gfx.pending.size());
+                }
                 if (g_gfx.flip_wait)
                     ps4draw::FlipWaits().suspends.fetch_add(1, std::memory_order_relaxed);
                 if ((g_gfx.suspends & (g_gfx.suspends - 1)) == 0)
@@ -1564,6 +1583,7 @@ static void RunGfxQueue(bool force) {
 }
 
 // Continues a suspended graphics queue if its wait is satisfied now (or timed out).
+extern "C" void ps4_metal_screen_debug_held(void);
 static void ResumeGfxQueue() {
     if (!g_gfx.active || !g_gfx.suspended_at) return;
     const GfxStream::Frame &f = g_gfx.cur.frames.back();
@@ -1581,9 +1601,13 @@ static void ResumeGfxQueue() {
             ps4_videoout_flip_label_info(WaitPollAddress(&f.words[f.pc]), &handle, &index, &prev);
             fprintf(stderr, "[ps4-gnm] flip-label wait given up after %.0f ms: handle %d, buffer %d, last flipped buffer %d "
                             "(%llu so far)\n", waited_ns / 1e6, handle, index, prev, (unsigned long long)n);
+            ps4_gnm_report_indirect("flip-label wait given up");
+            ps4_metal_screen_debug_held();
         }
     }
     if (ready) g_gfx.suspended_at = 0;
+    if (ps4_flip_trace_on() && g_gfx.flip_wait)
+        fprintf(stderr, "[flip-trace] %.1f gfx queue continues: %s\n", ps4_flip_trace_ms(), ready ? "label free" : "timed out");
     RunGfxQueue(!ready);
     g_queue_progress++;
     if (ready || !g_gfx.suspended_at) ps4draw::OnSubmit();
@@ -1776,14 +1800,26 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
 
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
-                          void (*on_done)(void *), void *arg) {
+                          void (*on_done)(void *), void *arg, int gpu_flip) {
     const GuestContext *mem_ctx = ctx && ctx->process_ctx ? ctx->process_ctx : ctx;
     const uint64_t pace_word = // as the title flips
         ps4_metal_screen_pace_word(mem_ctx ? mem_ctx->mem_base : nullptr, mem_ctx ? mem_ctx->mem_size : 0);
     std::scoped_lock lock(g_state.mutex);
     std::function<void()> fn;
     if (on_done) fn = [on_done, arg]() { on_done(arg); };
-    if (g_gfx.active || !g_gfx.pending.empty()) {
+    const bool queue_busy = g_gfx.active || !g_gfx.pending.empty();
+    if (!gpu_flip && queue_busy) {
+        static uint64_t ahead;
+        const uint64_t n = ++ahead;
+        if ((n & (n - 1)) == 0)
+            fprintf(stderr, "[ps4-gnm] CPU flip presented ahead of queued graphics work%s (%llu so far)\n",
+                    g_gfx.flip_wait ? " that waits for a flip" : "", (unsigned long long)n);
+    }
+    if (ps4_flip_trace_on())
+        fprintf(stderr, "[flip-trace] %.1f present %s (gfx active %d, suspended %d, %zu queued)\n", ps4_flip_trace_ms(),
+                gpu_flip && queue_busy ? "queued behind graphics work" : "now", (int)g_gfx.active,
+                g_gfx.suspended_at != 0, g_gfx.pending.size());
+    if (gpu_flip && queue_busy) {
         // the frame is still being rendered behind a suspended wait: flip after it
         GfxSubmit sub;
         sub.ctx = ctx;
