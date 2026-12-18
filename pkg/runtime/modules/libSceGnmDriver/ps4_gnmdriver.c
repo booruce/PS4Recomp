@@ -198,8 +198,18 @@ int32_t sceGnmGetOffChipTessellationBufferSize(void) {
     return (int32_t)GNM_TESSELLATION_RING_SIZE;
 }
 
+// The GPU core clock. The console reports Hz (800000000; shadPS4 too); 800 is kept for now:
+// with the real value NHL 24 keeps a higher resolution but steps it every few frames, and each step
+// shows a dark or stale frame here (the render targets of each extent are separate textures).
+// PS4_GNM_GPU_CLOCK_HZ=800000000 for the console's value.
 uint32_t sceGnmGetGpuCoreClockFrequency(void) {
-    return 800u; // Liverpool GPU base clock: 800 MHz
+    static uint32_t hz = 0;
+    if (!hz) {
+        const char *e = getenv("PS4_GNM_GPU_CLOCK_HZ");
+        hz = e ? (uint32_t)strtoul(e, NULL, 0) : 800u;
+        fprintf(stderr, "[ps4-gnm] sceGnmGetGpuCoreClockFrequency: %u Hz\n", hz);
+    }
+    return hz;
 }
 
 int32_t sceGnmAreSubmitsAllowed(void) {

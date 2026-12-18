@@ -21,6 +21,55 @@
 #include <mach/mach_vm.h>
 #endif
 #include "ps4_gnm_resources.h"
+
+// debug: PS4_GNM_TRACE_ADDR=<hex address>: every render target and storage image bound at that
+// address, buffer store over it and texture read of it (with what the read resolves to), with the
+// present index (at most 20000 lines).
+extern "C" uint64_t ps4_gnm_trace_present(void);
+static uint64_t g_trace_addrs[4];
+static uint64_t TraceAddr() { // non-zero when tracing; TraceHit tests an address
+    static const uint64_t a = [] {
+        const char* v = getenv("PS4_GNM_TRACE_ADDR"); // up to 4, comma separated
+        int n = 0;
+        for (const char* p = v; p && *p && n < 4;) {
+            char* e = nullptr;
+            g_trace_addrs[n++] = strtoull(p, &e, 16);
+            p = e && *e == ',' ? e + 1 : nullptr;
+        }
+        return n ? g_trace_addrs[0] : 0ull;
+    }();
+    return a;
+}
+static bool TraceHit(uint64_t addr) {
+    if (!TraceAddr()) return false;
+    for (uint64_t t : g_trace_addrs)
+        if (t && t == addr) return true;
+    return false;
+}
+static bool TraceAddrLine() {
+    static std::atomic<int> n{0};
+    return n.fetch_add(1, std::memory_order_relaxed) < 20000;
+}
+
+void GnmWatchFailures(id<MTLCommandBuffer> cb, const char* what) {
+    if (!cb) return;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusError) return;
+        static std::atomic<int> victims{0}, reports{0};
+        NSError* e = done.error;
+        if ([e.localizedDescription rangeOfString:@"InnocentVictim"].location != NSNotFound) {
+            if (victims.fetch_add(1, std::memory_order_relaxed) < 4)
+                fprintf(stderr, "[gnm-gpu] %s (%s) discarded: victim of a GPU error elsewhere\n", what,
+                        done.label.UTF8String ?: "");
+            return;
+        }
+        if (reports.fetch_add(1, std::memory_order_relaxed) >= 64) return;
+        fprintf(stderr, "[gnm-gpu] %s (%s) FAILED after %.1f ms: %s (code %ld)\n", what, done.label.UTF8String ?: "",
+                done.GPUEndTime > done.GPUStartTime ? (done.GPUEndTime - done.GPUStartTime) * 1e3 : 0.0,
+                e.localizedDescription.UTF8String, (long)e.code);
+        if (e.userInfo.count) fprintf(stderr, "[gnm-gpu]   error info: %s\n", e.userInfo.description.UTF8String);
+    }];
+}
 #include "ps4_hitch.h"
 
 #include <math.h>
@@ -1992,6 +2041,7 @@ fragment float4 probe_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sa
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLCommandBuffer> cb = [q commandBuffer];
+        GnmWatchFailures(cb, "resources blit 1994");
         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
         [re setRenderPipelineState:pso];
         [re setFragmentTexture:tex atIndex:0];
@@ -3459,6 +3509,7 @@ TextureCache::MemStats TextureCache::GetMemStats() const {
 void TextureCache::DrainQueueLocked() {
     if (!queue_) return;
     id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    GnmWatchFailures(cb, "resources blit 3461");
     [cb commit];
     [cb waitUntilCompleted];
 }
@@ -3743,6 +3794,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
         priv_stg = [device_ newBufferWithBytes:upload length:upload_size options:MTLResourceStorageModeShared];
         if (!priv_stg) return false;
         priv_cb = [queue_ commandBuffer];
+        GnmWatchFailures(priv_cb, "resources private copy");
         priv_bl = [priv_cb blitCommandEncoder];
         if (!priv_bl) return false;
     }
@@ -3962,6 +4014,7 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
         copy_hook_.preserve(copy_hook_.ctx, e->tex, t, sz);
     } else if (queue_) {
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        GnmWatchFailures(cb, "resources blit 3964");
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromTexture:e->tex toTexture:t];
         [bl endEncoding];
@@ -4066,6 +4119,7 @@ void TextureCache::VolumeToLayersLocked(Entry* e) {
         copy_hook_.volume_to_layers(copy_hook_.ctx, src, e->tex, layers);
     } else {
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        GnmWatchFailures(cb, "resources blit 4068");
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         for (uint32_t z = 0; z < layers; ++z)
             [bl copyFromTexture:src
@@ -4105,6 +4159,7 @@ void TextureCache::CopyLayersToVolumeLocked(id<MTLTexture> layers, id<MTLTexture
         return;
     }
     id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    GnmWatchFailures(cb, "resources blit 4107");
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     for (uint32_t z = 0; z < volume.depth; ++z)
         [bl copyFromTexture:layers
@@ -4230,6 +4285,23 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         rt = LastWrittenLocked(img.address, Entry::Color,
                                [&](const Entry* c) { return texel_fits(c) && c->width >= width && c->height >= height; });
         Entry* newest = LastWrittenLocked(img.address, Entry::Color, texel_fits);
+        // A newer surface with the image's row layout (pitch, tiling, texel size) is the image, a
+        // few rows and columns short (dynamic resolution draws a slightly smaller extent at the same
+        // pitch); an older covering surface with another layout (the HDR scene over the same
+        // memory) is not part of it at all. PS4_GNM_SAME_LAYOUT_FIRST=1 (off by default: not proven yet;
+        // with PS4_GNM_GPU_CLOCK_HZ=800000000 one test still flashed and once hung the GPU).
+        static const bool same_layout_first = [] {
+            const char* v = getenv("PS4_GNM_SAME_LAYOUT_FIRST");
+            return v && *v != '0';
+        }();
+        const auto same_layout = [&](const Entry* c) {
+            return c->tex_type == MTLTextureType2D && c->samples == 1 && c->surf.pitch == sd.pitch &&
+                   c->surf.tile_mode == sd.tile_mode && c->surf.alt_tile == sd.alt_tile &&
+                   GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block;
+        };
+        if (same_layout_first && rt && newest && newest != rt && newest->write_order > rt->write_order &&
+            img.mtl_texture_type == MTLTextureType2D && img.base_level == 0 && same_layout(newest) && !same_layout(rt))
+            rt = newest;
         if (!rt) {
             rt = newest;
         } else if (newest && newest->write_order > rt->write_order &&
@@ -4252,6 +4324,46 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                        c->surf.tile_mode == sd.tile_mode && c->surf.alt_tile == sd.alt_tile &&
                        GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block;
             });
+        }
+        if (rt && rt->mtl_format != img.pixel.mtl_format &&
+            SrgbTwinFormat((MTLPixelFormat)rt->mtl_format) != (MTLPixelFormat)img.pixel.mtl_format &&
+            (img.width >= 512 || img.height >= 512)) {
+            static std::atomic<int> shown{0};
+            static std::unordered_map<uint64_t, uint64_t>& last = *new std::unordered_map<uint64_t, uint64_t>;
+            const uint64_t key = img.address ^ ((uint64_t)img.pixel.mtl_format << 40) ^ ((uint64_t)rt->mtl_format << 48) ^
+                                 ((uint64_t)rt->width << 20) ^ width;
+            const uint64_t now = ps4_gnm_trace_present();
+            uint64_t& prev = last[key];
+            const bool new_run = prev + 1 < now;
+            prev = now;
+            if (new_run && shown.fetch_add(1, std::memory_order_relaxed) < 2000)
+                fprintf(stderr, "[gnm-tex] present %llu 0x%llx: %ux%u T# fmt %u reads a %ux%u surface of fmt %u (order %llu; "
+                                "newest there %ux%u fmt %u order %llu)\n",
+                        (unsigned long long)ps4_gnm_trace_present(), (unsigned long long)img.address, width, height,
+                        (unsigned)img.pixel.mtl_format, rt->width, rt->height, (unsigned)rt->mtl_format,
+                        (unsigned long long)rt->write_order, newest ? newest->width : 0, newest ? newest->height : 0,
+                        newest ? (unsigned)newest->mtl_format : 0, newest ? (unsigned long long)newest->write_order : 0ull);
+        }
+        if (TraceHit(img.address) && TraceAddrLine())
+            fprintf(stderr, "[trace-addr] present %llu 0x%llx: texture read fmt %u %ux%u -> %s %ux%u fmt %u order %llu (newest %ux%u fmt %u order %llu)%s\n",
+                    (unsigned long long)ps4_gnm_trace_present(), (unsigned long long)img.address, (unsigned)img.pixel.mtl_format, width, height,
+                    rt ? "surface" : "no surface", rt ? rt->width : 0, rt ? rt->height : 0, rt ? (unsigned)rt->mtl_format : 0,
+                    rt ? (unsigned long long)rt->write_order : 0ull, newest ? newest->width : 0, newest ? newest->height : 0,
+                    newest ? (unsigned)newest->mtl_format : 0, newest ? (unsigned long long)newest->write_order : 0ull,
+                    prefix ? " +prefix" : "");
+        if (rt && newest && newest != rt && newest->write_order > rt->write_order) {
+            static std::atomic<int> shown{0};
+            if (shown.fetch_add(1, std::memory_order_relaxed) < 2000)
+                fprintf(stderr,
+                        "[gnm-tex] present %llu 0x%llx: %ux%u T# (pitch %u tile %u/%u fmt %u, type %lu) over the newer %ux%u surface (pitch "
+                        "%u tile %u/%u fmt %u type %lu samples %u) and the older covering %ux%u one (pitch %u tile %u/%u "
+                        "fmt %u): %s\n",
+                        (unsigned long long)ps4_gnm_trace_present(), (unsigned long long)img.address, width, height, sd.pitch, (unsigned)sd.tile_mode, (unsigned)sd.alt_tile,
+                        (unsigned)img.pixel.mtl_format, (unsigned long)img.mtl_texture_type, newest->width, newest->height,
+                        newest->surf.pitch, (unsigned)newest->surf.tile_mode, (unsigned)newest->surf.alt_tile, (unsigned)newest->mtl_format,
+                        (unsigned long)newest->tex_type, (unsigned)newest->samples, rt->width, rt->height, rt->surf.pitch,
+                        (unsigned)rt->surf.tile_mode, (unsigned)rt->surf.alt_tile, (unsigned)rt->mtl_format,
+                        prefix ? "its rows merged over the older one" : "THE OLDER ONE IS READ");
         }
     }
     if (Entry* e = rt) {
@@ -4317,6 +4429,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                 copy_hook_.copy(copy_hook_.ctx, e->tex, copy, sz);
             } else {
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                GnmWatchFailures(cb, "resources blit 4319");
                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                 [bl copyFromTexture:e->tex
                         sourceSlice:0
@@ -4336,6 +4449,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                     copy_hook_.copy(copy_hook_.ctx, prefix->tex, copy, psz);
                 } else {
                     id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                    GnmWatchFailures(cb, "resources blit 4338");
                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                     [bl copyFromTexture:prefix->tex
                             sourceSlice:0
@@ -4530,6 +4644,13 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                                             bool guest_write_pending, id<MTLTexture>* grown_from) {
     if (grown_from) *grown_from = nil;
     if (!cb.bound || cb.mtl_format == 0 || !device_) return nil;
+    static uint64_t traced_rt = 0;
+    const uint64_t rt_key = (uint64_t)cb.mtl_format << 48 ^ (uint64_t)cb.pitch << 32 ^ cb.extent_width << 16 ^ cb.extent_height;
+    if (TraceHit(cb.address) && written && rt_key != traced_rt && TraceAddrLine() && (traced_rt = rt_key))
+        fprintf(stderr, "[trace-addr] present %llu 0x%llx: render target fmt %u %ux%u pitch %u%s (first of a run)\n",
+                (unsigned long long)ps4_gnm_trace_present(), (unsigned long long)cb.address, (unsigned)cb.mtl_format,
+                cb.extent_width ? cb.extent_width : cb.pitch, cb.extent_height ? cb.extent_height : cb.height, cb.pitch,
+                written ? " written" : "");
     TimedLock lk(mutex_);
     const uint32_t w = (cb.extent_width && cb.extent_width <= cb.pitch) ? cb.extent_width : cb.pitch;
     const uint32_t h = (cb.extent_height && cb.extent_height <= cb.height + 64) ? cb.extent_height : cb.height;
@@ -4931,6 +5052,19 @@ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MT
     return layout.num_mips;
 }
 
+bool TextureCache::MayAliasCopy(const ImageDesc& img) const {
+    if (!img.valid || !img.address || img.pixel.compressed || !HintNear(img.address, 1)) return false;
+    TimedLock lk(mutex_);
+    const auto range = entries_.equal_range(img.address);
+    for (auto it = range.first; it != range.second; ++it) {
+        const Entry* e = it->second;
+        if (e->kind != Entry::Color || !e->tex || !e->write_order) continue;
+        if (e->width == img.width && e->height == img.height) continue;
+        if (!e->alias || e->alias_generation != e->generation) return true;
+    }
+    return false;
+}
+
 std::pair<uint64_t, uint64_t> TextureCache::ColorTargetVersion(uint64_t address, id<MTLTexture> tex) const {
     if (!HintNear(address, 1)) return {};
     TimedLock lk(mutex_);
@@ -5267,6 +5401,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
     const bool is3d = tex.textureType == MTLTextureType3D;
     const NSUInteger slices = tex.arrayLength * (cube ? 6 : 1);
     id<MTLCommandBuffer> cb = [q commandBuffer];
+    GnmWatchFailures(cb, "resources blit 5269");
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     NSUInteger off = 0;
     const bool ds = fmt == kDepth32Float_Stencil8;
@@ -5368,6 +5503,9 @@ void TextureCache::GpuEntriesOverlappingLocked(uint64_t addr, uint64_t size, std
 }
 
 void TextureCache::NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch, uint64_t encoded_at) {
+    if (TraceAddr() && TraceAddr() >= addr && TraceAddr() < addr + size && TraceAddrLine())
+        fprintf(stderr, "[trace-addr] present %llu: buffer store 0x%llx+0x%llx\n",
+                (unsigned long long)ps4_gnm_trace_present(), (unsigned long long)addr, (unsigned long long)size);
     if (!size || addr + size < addr || !HintNear(addr, size)) return;
     TimedLock lk(mutex_);
     GpuEntriesOverlappingLocked(addr, size, &overlap_scratch_);
@@ -5545,6 +5683,9 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
     if (!img.valid || img.address == 0 || img.pixel.mtl_format == 0 || img.pixel.compressed ||
         !device_)
         return nil;
+    if (TraceHit(img.address) && TraceAddrLine())
+        fprintf(stderr, "[trace-addr] present %llu 0x%llx: storage image fmt %u %ux%u\n",
+                (unsigned long long)ps4_gnm_trace_present(), (unsigned long long)img.address, (unsigned)img.pixel.mtl_format, img.width, img.height);
     const SurfaceDesc sd = img.ToSurfaceDesc();
     if (sd.bpp == 0) return nil;
     TimedLock lk(mutex_);
@@ -5664,6 +5805,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
     }
     id<MTLBuffer> buf = [dev newBufferWithLength:out->size() options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = [q commandBuffer];
+    GnmWatchFailures(cb, "resources blit 5666");
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     [bl copyFromTexture:tex
                      sourceSlice:slice

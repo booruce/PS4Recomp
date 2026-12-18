@@ -2298,16 +2298,75 @@ void NoteBufferStore(uint64_t addr, uint64_t size) {
 
 // Recent buffer writers (shader, guest range, submission, present), for naming the writer of
 // indirect arguments the cap found garbage in (ReportCappedIndirect). Encoder thread only.
+// Also CP writes (kind) and, for shaders, the guest buffers they read (reads; GDS: lo ~0).
 struct RecentWriter {
     uint64_t shader = 0, lo = 0, hi = 0, submit = 0, present = 0;
-    bool compute = false;
+    bool compute = false, async = false;
+    const char* kind = nullptr;
+    uint8_t nreads = 0;
+    uint64_t reads[3][2] = {};
+    const char* where = "";           // the command buffer target (or the re-run queue)
+    uint64_t cmd = 0, encoder = 0;    // the main command buffer's number and the encoder serial then
+    const void* obj = nullptr;        // the MTLBuffer written through
+    const void* read_obj[3] = {};     // and those read through
+    uint32_t read_val[3][4] = {};     // the first dwords of each read, in guest memory when it was bound
 };
-RecentWriter g_writers[512];
+constexpr uint64_t kWriters = 4096;
+RecentWriter g_writers[kWriters];
 uint64_t g_writers_n = 0;
-void NoteRecentWriter(uint64_t shader, bool compute, uint64_t addr, uint64_t size) {
-    RecentWriter& w = g_writers[g_writers_n++ % 512];
-    w = {shader, addr, addr + size, S.submit_idx, S.present_idx, compute};
+const char* WriterWhere() {
+    const GnmCmdTarget t = S.be ? S.be->Target() : GnmCmdTarget::Main;
+    return t == GnmCmdTarget::AsyncCompute ? "async" : t == GnmCmdTarget::Upload ? "upload" : "main";
 }
+void NoteRecentWriter(uint64_t shader, bool compute, uint64_t addr, uint64_t size, const void* obj = nullptr,
+                      bool rerun = false) {
+    RecentWriter& w = g_writers[g_writers_n++ % kWriters];
+    w = {shader, addr, addr + size, S.submit_idx, S.present_idx, compute, S.async.in_scope};
+    w.obj = obj;
+    w.where = rerun ? "re-run queue" : WriterWhere();
+    w.cmd = S.cmd_index;
+    w.encoder = S.be ? S.be->EncoderSerial() : 0;
+}
+RecentWriter& NoteRecentCpWrite(const char* kind, uint64_t addr, uint64_t size, const void* obj = nullptr) {
+    RecentWriter& w = g_writers[g_writers_n++ % kWriters];
+    w = {0, addr, addr + size, S.submit_idx, S.present_idx, false, S.async.in_scope, kind};
+    w.obj = obj;
+    w.where = WriterWhere();
+    w.cmd = S.cmd_index;
+    w.encoder = S.be ? S.be->EncoderSerial() : 0;
+    return w;
+}
+// What each small GPU DMA copied, as the GPU copied it: a second copy of its source into slot
+// (writer index % kWriters) of this buffer, in the same blit encoder (ReportCappedIndirect).
+id<MTLBuffer> g_dma_log = nil;
+void LogDmaCopy(id<MTLBuffer> sb, uint64_t soff, uint32_t n) {
+    if (n > 16 || !g_writers_n) return;
+    if (!g_dma_log) {
+        g_dma_log = [S.dev newBufferWithLength:kWriters * 16 options:MTLResourceStorageModeShared];
+        if (!g_dma_log) return;
+        memset(g_dma_log.contents, 0xAB, kWriters * 16);
+        S.be->MakeResident(g_dma_log, GnmResidencyClass::Builtin);
+    }
+    S.be->CopyBuffer(sb, soff, g_dma_log, ((g_writers_n - 1) % kWriters) * 16, n);
+}
+
+bool FlashDetectOn();
+// the shader just bound (g_bind_reads) writing rt, and the images it samples: PS4_FLASH_DETECT
+void NoteFinalDraw(uint64_t rt, uint64_t ps, const uint64_t* sampled = nullptr, uint8_t nsampled = 0,
+                   const std::vector<uint32_t>* snaps = nullptr);
+
+// The read buffers of the shader being bound, given to the writers it noted (BindStage).
+uint64_t g_bind_reads[3][2];
+const void* g_bind_read_obj[3];
+// the textures the stage being bound samples (address, texture): PS4_FLASH_DETECT
+struct BoundTex {
+    uint64_t addr;
+    __unsafe_unretained id<MTLTexture> tex;
+};
+BoundTex g_bind_tex[6];
+uint8_t g_bind_ntex = 0;
+uint32_t g_bind_read_val[3][4];
+uint8_t g_bind_nreads = 0;
 
 void FlushBufferStores() {
     if (S.tex) {
@@ -3751,7 +3810,8 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     // A cache hit served from the entry's template (hit->fast) has no MSL: its final MSL's hash and
     // library key were recorded in an earlier session, and the MSL is read only if it must be
     // compiled (below).
-    const bool fast = hit && hit->fast;
+    static const bool dumping = getenv("PS4_GNM_MSL_DUMP") != nullptr; // every shader's MSL is made and dumped
+    const bool fast = hit && hit->fast && !dumping;
     std::string msl_str;
     uint64_t mh = 0;
     const auto make_msl = [&] {
@@ -4580,7 +4640,69 @@ struct BindCtx {
     const RegSnap* regs;
     uint32_t num_workgroups = 1; // compute: for the LDS-spill buffer
     uint32_t loop_budget = ps4gnm::kShaderLoopBudget; // fragment and compute stages
+    // SnapInputs' copies of the stage's small read-only buffers and when the CP took them
+    const std::vector<uint32_t>* snaps = nullptr;
+    uint64_t table_snap = 0;
 };
+
+// Small read-only buffers (constants) a stage reads, copied when the CP prepares the draw or
+// dispatch, as it copies the stage's tables (BuildFlat). The GPU reads them when the work runs,
+// which here is later than on the console, where it closely follows the submission: the game
+// rewrites such memory once it has handed the work to the GPU (per-frame constant rings), and a
+// dispatch run after that read constants of a later use of the memory (a job size multiplier of
+// 0x800000 instead of 64: garbage indirect dispatch sizes). Each copy: buffer index, base (2
+// dwords), bytes, then the bytes. BindStage binds a copy instead of the guest memory unless GPU
+// work the CP could not see writes the range (OverlapsWriteAfter) or a GPU-owned surface is there.
+// PS4_GNM_SNAP_INPUTS=0 turns it off; =<bytes> sets the largest buffer copied (default 4096).
+uint32_t SnapInputsMax() {
+    static const uint32_t n = [] {
+        const char* e = getenv("PS4_GNM_SNAP_INPUTS");
+        return e ? (uint32_t)strtoul(e, nullptr, 0) : 4096u;
+    }();
+    return n;
+}
+
+void SnapInputs(const Shader* s, const std::vector<uint32_t>& flat, std::vector<uint32_t>* out) {
+    out->clear();
+    const uint32_t max = SnapInputsMax();
+    if (!max || !S.ctx) return;
+    for (uint32_t i = 0; i < s->bufs.size(); ++i) {
+        const gcn_buffer_binding& bb = s->bufs[i];
+        if (bb.type != GCN_BUFFER_GUEST || bb.is_written) continue;
+        uint32_t v[4];
+        gcn_buffer_desc bd{};
+        if (!gcn_shader_fetch_buffer_sharp(s->sh, i, flat.data(), s->code_addr, v)) continue;
+        gcn_decode_buffer(v, &bd);
+        if (bd.base_address == 0 || bd.size_bytes == 0 || bd.size_bytes > max) continue;
+        const uint64_t base = bd.base_address & ~3ull;
+        const uint32_t bytes = (bd.size_bytes + (uint32_t)(bd.base_address - base) + 3) & ~3u;
+        if (base + bytes > S.ctx->mem_size || !GuestAddressMapped(S.ctx, base) ||
+            !GuestAddressMapped(S.ctx, base + bytes - 1))
+            continue;
+        const size_t at = out->size();
+        out->resize(at + 4 + bytes / 4);
+        if (!ReadGuest(S.ctx, base, out->data() + at + 4, bytes)) {
+            out->resize(at);
+            continue;
+        }
+        (*out)[at] = i;
+        (*out)[at + 1] = (uint32_t)base;
+        (*out)[at + 2] = (uint32_t)(base >> 32);
+        (*out)[at + 3] = bytes;
+    }
+}
+
+// The copy of buffer i over [base, base + bytes) in `snaps`, or nullptr.
+const uint32_t* FindSnap(const std::vector<uint32_t>& snaps, uint32_t i, uint64_t base, uint32_t bytes) {
+    for (size_t at = 0; at + 4 <= snaps.size(); at += 4 + snaps[at + 3] / 4) {
+        if (snaps[at] != i) continue;
+        const uint64_t b = (uint64_t)snaps[at + 1] | ((uint64_t)snaps[at + 2] << 32);
+        return b == base && snaps[at + 3] == bytes ? snaps.data() + at + 4 : nullptr;
+    }
+    return nullptr;
+}
+
+std::atomic<uint64_t> g_snap_bound{0}, g_snap_live{0};
 
 uint32_t PixelLoopBudget(const MTLScissorRect& sc) {
     return ps4gnm::LoopBudgetFor((uint64_t)sc.width * sc.height);
@@ -6146,6 +6268,9 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
     const size_t argtab_n = s->info.msl_argument_buffer >= 0 ? s->info.msl_argument_buffer_entries : 0;
     argtab.assign(argtab_n, S.dummy.gpuAddress);
     if (!argtab.empty()) b.Use(S.dummy, false);
+    const uint64_t writers_before = g_writers_n;
+    g_bind_nreads = 0;
+    g_bind_ntex = 0;
     for (uint32_t i = 0; i < s->bufs.size(); ++i) {
         const gcn_buffer_binding& bb = s->bufs[i];
         if (bb.num_msl_buffers == 0 && bb.msl_arg_index >= argtab.size()) continue;
@@ -6183,7 +6308,26 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             const uint32_t bound_bytes = base == bd.base_address
                                              ? bd.size_bytes
                                              : (bd.size_bytes + (uint32_t)(bd.base_address - base) + 3) & ~3u;
-            if (!GuestBuffer(base, bound_bytes, bb.is_written ? GuestAccess::Write : GuestAccess::Read, &mb, &off)) {
+            const uint32_t* snap = !bb.is_written && bc.snaps && !bc.snaps->empty()
+                                       ? FindSnap(*bc.snaps, i, base, bound_bytes)
+                                       : nullptr;
+            if (snap) {
+                GpuWrite hit{};
+                uint64_t pending_seq = 0;
+                PruneTableWrites();
+                if (OverlapsWriteAfter(base, bound_bytes, bc.table_snap, &hit, &pending_seq) ||
+                    (S.tex && S.tex->OverlapsGpuTexture(base, bound_bytes))) {
+                    snap = nullptr;
+                    g_snap_live.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            void* snap_ptr = nullptr;
+            size_t snap_off = 0;
+            if (snap && S.arena.Alloc(S.dev, bound_bytes, 256, &mb, &snap_off, &snap_ptr)) {
+                memcpy(snap_ptr, snap, bound_bytes);
+                off = snap_off;
+                g_snap_bound.fetch_add(1, std::memory_order_relaxed);
+            } else if (!GuestBuffer(base, bound_bytes, bb.is_written ? GuestAccess::Write : GuestAccess::Read, &mb, &off)) {
                 RLog("buf-range", "shader 0x%llx: buffer %u out of range (0x%llx+0x%x)",
                      (unsigned long long)s->code_addr, i, (unsigned long long)base, bd.size_bytes);
                 mb = S.dummy;
@@ -6191,6 +6335,15 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 break;
             }
             if (cap::g_pass) cap::NoteBuffer(b.stage, i, v, base, bound_bytes, bd.stride, bb.is_written);
+            if (!bb.is_written && g_bind_nreads < 3) {
+                memset(g_bind_read_val[g_bind_nreads], 0, 16);
+                if (S.ctx && base + 16 <= S.ctx->mem_size && GuestAddressMapped(S.ctx, base) &&
+                    GuestAddressMapped(S.ctx, base + 15))
+                    memcpy(g_bind_read_val[g_bind_nreads], S.ctx->mem_base + base, 16);
+                g_bind_read_obj[g_bind_nreads] = (__bridge const void*)mb;
+                g_bind_reads[g_bind_nreads][0] = base;
+                g_bind_reads[g_bind_nreads++][1] = bound_bytes;
+            }
             if (static const char* cw = getenv("PS4_GNM_WATCH_CPU_WRITES"); cw) {
                 static char* colon = nullptr;
                 static const uint64_t cw_ps = strtoull(cw, &colon, 0);
@@ -6270,7 +6423,8 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             }
             if (bb.is_written) {
                 NoteGpuWrite(base, bd.size_bytes);
-                NoteRecentWriter(s->code_addr, b.stage == Stage::Compute, base, bd.size_bytes);
+                NoteRecentWriter(s->code_addr, b.stage == Stage::Compute, base, bd.size_bytes, (__bridge const void*)mb,
+                                 b.raw != nil);
                 if (!unbounded) NoteBufferStore(bd.base_address, bd.size_bytes);
                 // a fill of CMASK/HTILE is a fast clear; a read-modify-write is not
                 if (b.stage == Stage::Compute && !bb.is_read && IsBufferFill(s, flat)) {
@@ -6289,6 +6443,12 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             continue;
         case GCN_BUFFER_GDS:
             mb = S.gds_buf;
+            NoteRecentWriter(s->code_addr, b.stage == Stage::Compute, 1ull << 60, 0x10000, (__bridge const void*)mb);
+            if (g_bind_nreads < 3) {
+                g_bind_read_obj[g_bind_nreads] = (__bridge const void*)mb;
+                g_bind_reads[g_bind_nreads][0] = ~0ull;
+                g_bind_reads[g_bind_nreads++][1] = 0;
+            }
             break;
         case GCN_BUFFER_BDA_PAGETABLE:
             // a draw stage: map the pages earlier draws met unmapped before the table is bound
@@ -6337,6 +6497,13 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             argtab[bb.msl_arg_index] = mb.gpuAddress + off;
             if (mb != S.dummy) b.Use(mb, bb.is_written);
         }
+    }
+    for (uint64_t k = writers_before; k < g_writers_n; ++k) {
+        RecentWriter& w = g_writers[k % kWriters];
+        w.nreads = g_bind_nreads;
+        memcpy(w.reads, g_bind_reads, sizeof(w.reads));
+        memcpy(w.read_obj, g_bind_read_obj, sizeof(w.read_obj));
+        memcpy(w.read_val, g_bind_read_val, sizeof(w.read_val));
     }
 
     // the counts (3 KB) only for a shader whose tables are logged at this binding
@@ -6445,6 +6612,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                                (uint32_t)img.tile_mode);
             }
         }
+        if (tex && !ib.is_storage && g_bind_ntex < 6) g_bind_tex[g_bind_ntex++] = {img.address, tex};
         // PS4_GNM_DUMP_TEX=<address>: the first sampled image at that address is written once: its guest
         // bytes and the bound texture's contents (debugging; needs PS4_SCREENSHOT_DIR).
         static const uint64_t dump_tex_addr = getenv("PS4_GNM_DUMP_TEX") ? strtoull(getenv("PS4_GNM_DUMP_TEX"), nullptr, 0) : 0;
@@ -6487,6 +6655,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                     const NSUInteger bw = (tex.width + 3) / 4, bh = (tex.height + 3) / 4;
                     id<MTLBuffer> rb = [S.dev newBufferWithLength:bw * bh * block_bytes options:MTLResourceStorageModeShared];
                     id<MTLCommandBuffer> cb = [q commandBuffer];
+                    GnmWatchFailures(cb, "draw 6489");
                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                     [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                              sourceSize:MTLSizeMake(tex.width, tex.height, 1) toBuffer:rb destinationOffset:0
@@ -11327,6 +11496,25 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, 
     } else if (!GuestBuffer(src, n, GuestAccess::Read, &sb, &soff)) {
         return false;
     }
+    RecentWriter* noted = nullptr;
+    if (dst_gds) {
+        RecentWriter& w = NoteRecentCpWrite(src_fill ? "GPU DMA fill into GDS" : "GPU DMA into GDS", (1ull << 60) + dst, n,
+                                            (__bridge const void*)db);
+        noted = &w;
+    } else {
+        const bool cring = queue == kQueueCompute;
+        RecentWriter& w = NoteRecentCpWrite(src_gds ? (cring ? "compute-ring GPU DMA from GDS" : "GPU DMA from GDS")
+                                            : src_fill ? (cring ? "compute-ring GPU DMA fill" : "GPU DMA fill")
+                                                       : (cring ? "compute-ring GPU DMA" : "GPU DMA"),
+                                            dst, n, (__bridge const void*)db);
+        if (!src_fill) {
+            w.nreads = 1;
+            w.reads[0][0] = src_gds ? (1ull << 60) + src : src;
+            w.reads[0][1] = n;
+            w.read_obj[0] = (__bridge const void*)sb;
+        }
+        noted = &w;
+    }
     if (src_fill && !dst_gds) ClearByDccFill(dst, n, fill_value);
     // a compute ring's DMA goes where its work goes (asynchronous compute)
     if (g_async_compute && queue == kQueueCompute) {
@@ -11338,10 +11526,12 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, 
             CommitMainComputeForAsync();
             AsyncScope scope;
             AsyncAfterMainCompute();
+            if (noted) noted->async = true;
             if (S.be->OpenEncoder() != GnmEncoder::None) S.be->EndEncoder();
             S.be->BeginCopies();
             if (src_fill && !sb) S.be->FillBuffer(db, doff, n, (uint8_t)(fill_value & 0xFF));
             else S.be->CopyBuffer(sb, soff, db, doff, n);
+            if (!src_fill && noted) LogDmaCopy(sb, soff, n);
             S.be->EndEncoder();
             if (src_fill && sb) S.be->Evict(sb, OpenSeqMax());
             LogWork("dma");
@@ -11369,6 +11559,7 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, 
     }
     if (src_fill && !sb) S.be->FillBuffer(db, doff, n, (uint8_t)(fill_value & 0xFF));
     else S.be->CopyBuffer(sb, soff, db, doff, n);
+    if (!src_fill && noted) LogDmaCopy(sb, soff, n);
     S.copy_writes.push_back({dst_lo, dst_hi});
     S.pending = true;
     if (src_fill && sb) S.be->Evict(sb, OpenSeqMax()); // the pattern: used by the open seq only
@@ -11911,6 +12102,8 @@ void SetExtentHints(const uint32_t cb[8], uint32_t db) {
 // inputs while the background encoder still reads them. A completion label only permits omitting
 // the per-present GPU drain; it does not remove that submit-side protection.
 static ps4gnm::CompletionFenceState g_gpu_fence_state;
+
+
 void NoteGpuFence() { g_gpu_fence_state.NoteSubmitFence(); }
 void NoteGpuCompletionLabel() { g_gpu_fence_state.NoteCompletionLabel(); }
 
@@ -12138,6 +12331,7 @@ void NotifyGuestWrite(uint64_t addr, uint64_t size, bool is_fill, uint32_t fill_
 
 void NotifyGuestWriteImpl(uint64_t addr, uint64_t size, bool is_fill, uint32_t fill_value, bool cp_dma) {
     if (!S.enabled.load(std::memory_order_acquire)) return;
+    NoteRecentCpWrite(cp_dma ? "CP DMA (CPU)" : "CP/CPU write", addr, size);
     if (cp_dma) {
         FlushPendingTess();
         FlushDeferredHleCopies();
@@ -15322,6 +15516,7 @@ void DrawEncode(DrawRec& r) {
                 NoteSkip(SkipReason::PsBind);
                 return;
             }
+            if (FlashDetectOn()) NoteFinalDraw(S.pass.color_addr[0], ps->code_addr);
         }
         // BindStage may have flushed (texture hazard) and closed the encoder
         if (S.be->OpenEncoder() != GnmEncoder::Render || S.be->EncoderSerial() != enc_serial) {
@@ -15470,6 +15665,7 @@ struct DispatchRec {
     int ring = -1;              // the compute ring (CP slot), -1: graphics
     std::vector<uint32_t> flat;
     std::vector<std::array<uint64_t, 2>> reads;
+    std::vector<uint32_t> snaps; // SnapInputs
     StageImages img;
     // guest memory fast path (GmPlan): the ticket and the shader's predicted written pages
     uint64_t gm_ticket = 0;
@@ -15482,6 +15678,7 @@ struct DispatchRec {
         queue = "";
         flat.clear();
         reads.clear();
+        snaps.clear();
         img.Clear();
         gm_ticket = 0;
         gm_pred.reset();
@@ -15615,6 +15812,7 @@ void ReportIndirect(const char* why) {
 }
 
 extern "C" void ps4_gnm_report_indirect(const char* why) { ReportIndirect(why); }
+extern "C" uint64_t ps4_gnm_trace_present(void) { return S.present_idx; }
 
 // PS4_GNM_INDIRECT_CAP=<groups> (default 65535, 0: off, for draws too: CapIndirectDraw): an indirect
 // dispatch whose group count in any dimension exceeds it, or whose total exceeds 256 times it, runs no groups. Arguments read before their writer landed are garbage
@@ -15677,11 +15875,63 @@ struct CapTag {
     uint64_t cs = 0, guest = 0, submit = 0, present = 0, writers_n = 0;
     const char* queue = "";
     bool gate = false;
+    const char* where = "";
+    uint64_t cmd = 0, encoder = 0;
 };
 CapTag g_cap_tags[1024];
 uint32_t g_cap_tag_n = 0;
 
 uint32_t IndirectCapCount() { return g_cap_count ? *(volatile uint32_t*)g_cap_count.contents : 0; }
+
+// The inputs of writer k (what it read, or copied from) and, for each, the writes before it over
+// them, followed back `depth` more steps (ReportCappedIndirect).
+void PrintWriterInputs(uint64_t k, int depth) {
+    const RecentWriter& w = g_writers[k % kWriters];
+    for (uint8_t r = 0; r < w.nreads; ++r) {
+        const uint64_t lo = w.reads[r][0], hi = lo + w.reads[r][1];
+        if (lo == ~0ull) {
+            fprintf(stderr, "[gnm-indirect] %*sreads GDS\n", depth * 2 + 2, "");
+            continue;
+        }
+        const bool gds = lo >= (1ull << 60);
+        char now[160] = "";
+        if (w.reads[r][1] <= 16) {
+            uint32_t v[4] = {};
+            const uint64_t n = w.reads[r][1] / 4;
+            if (gds && S.gds && lo - (1ull << 60) + n * 4 <= 0x10000) memcpy(v, S.gds + (lo - (1ull << 60)), n * 4);
+            else if (!gds && S.ctx && lo + n * 4 <= S.ctx->mem_size && GuestAddressMapped(S.ctx, lo))
+                memcpy(v, S.ctx->mem_base + lo, n * 4);
+            int at = snprintf(now, sizeof(now), " (now");
+            for (uint64_t d = 0; d < n; ++d) at += snprintf(now + at, sizeof(now) - at, " %u", v[d]);
+            if (!w.kind && !gds) {
+                at += snprintf(now + at, sizeof(now) - at, "; when bound");
+                for (uint64_t d = 0; d < n; ++d) at += snprintf(now + at, sizeof(now) - at, " %u", w.read_val[r][d]);
+            }
+            snprintf(now + at, sizeof(now) - at, ")");
+        }
+        fprintf(stderr, "[gnm-indirect] %*sreads %s0x%llx+0x%llx%s through %p; before that written by:\n", depth * 2 + 2, "",
+                gds ? "GDS " : "", (unsigned long long)(gds ? lo - (1ull << 60) : lo), (unsigned long long)w.reads[r][1],
+                now, w.read_obj[r]);
+        int found = 0;
+        for (uint64_t q = k; q-- > 0 && q + kWriters > g_writers_n && found < 3;) {
+            const RecentWriter& x = g_writers[q % kWriters];
+            if (x.lo >= hi || x.hi <= lo) continue;
+            found++;
+            char copied[48] = "";
+            if (x.kind && g_dma_log && x.nreads && x.reads[0][1] <= 16)
+                snprintf(copied, sizeof(copied), " (copied %u)", ((const uint32_t*)g_dma_log.contents)[(q % kWriters) * 4]);
+            fprintf(stderr, "[gnm-indirect] %*s- %s 0x%llx%s over %s0x%llx-0x%llx: submit %llu present %llu (%s cb %llu enc %llu)%s, through %p%s\n",
+                    depth * 2 + 4, "", x.kind ? x.kind : x.compute ? "CS" : "PS/VS", (unsigned long long)x.shader, copied,
+                    x.lo >= (1ull << 60) ? "GDS " : "", (unsigned long long)(x.lo >= (1ull << 60) ? x.lo - (1ull << 60) : x.lo),
+                    (unsigned long long)(x.hi >= (1ull << 60) ? x.hi - (1ull << 60) : x.hi), (unsigned long long)x.submit,
+                    (unsigned long long)x.present, x.where, (unsigned long long)x.cmd, (unsigned long long)x.encoder,
+                    x.async ? " ON THE ASYNC QUEUE" : "", x.obj,
+                    x.obj && w.read_obj[r] && x.obj != w.read_obj[r] ? " (another buffer)" : "");
+            if (depth < 4 && found == 1) PrintWriterInputs(q, depth + 1);
+        }
+        if (!found) fprintf(stderr, "[gnm-indirect] %*s- nothing recent\n", depth * 2 + 4, "");
+    }
+}
 
 // The garbage the cap kernel logged since the last call: the dispatch, its arguments then and in
 // guest memory now, and the buffer writers over them encoded before it (encoder thread).
@@ -15693,22 +15943,25 @@ void ReportCappedIndirect(uint32_t from, uint32_t to) {
         const CapTag& t = g_cap_tags[tag % 1024];
         uint32_t now[3] = {};
         if (t.guest && S.ctx && t.guest + 12 <= S.ctx->mem_size) memcpy(now, S.ctx->mem_base + t.guest, 12);
-        fprintf(stderr, "[gnm-indirect] garbage: %s CS 0x%llx (submit %llu, present %llu, %s): GPU read %ux%ux%u; "
+        fprintf(stderr, "[gnm-indirect] garbage: %s CS 0x%llx (submit %llu, present %llu, %s cb %llu enc %llu, %s): GPU read %ux%ux%u; "
                         "args 0x%llx hold %ux%ux%u now\n",
                 t.queue, (unsigned long long)t.cs, (unsigned long long)t.submit, (unsigned long long)t.present,
+                t.where, (unsigned long long)t.cmd, (unsigned long long)t.encoder,
                 t.gate ? "guest memory gate" : "indirect", log[5 + i * 4], log[6 + i * 4], log[7 + i * 4],
                 (unsigned long long)t.guest, now[0], now[1], now[2]);
         int shown = 0;
-        for (uint64_t k = g_writers_n; k-- > 0 && k + 512 > g_writers_n && shown < 6;) {
-            const RecentWriter& w = g_writers[k % 512];
+        for (uint64_t k = g_writers_n; k-- > 0 && k + kWriters > g_writers_n && shown < 6;) {
+            const RecentWriter& w = g_writers[k % kWriters];
             if (!t.guest || w.lo >= t.guest + 12 || w.hi <= t.guest) continue;
             shown++;
-            fprintf(stderr, "[gnm-indirect]   writer %s 0x%llx over 0x%llx-0x%llx: submit %llu present %llu, %s the dispatch\n",
-                    w.compute ? "CS" : "PS/VS", (unsigned long long)w.shader, (unsigned long long)w.lo,
-                    (unsigned long long)w.hi, (unsigned long long)w.submit, (unsigned long long)w.present,
-                    k < t.writers_n ? "encoded before" : "encoded after");
+            fprintf(stderr, "[gnm-indirect]   writer %s 0x%llx over 0x%llx-0x%llx: submit %llu present %llu, %s cb %llu enc %llu%s, %s the dispatch\n",
+                    w.kind ? w.kind : w.compute ? "CS" : "PS/VS", (unsigned long long)w.shader, (unsigned long long)w.lo,
+                    (unsigned long long)w.hi, (unsigned long long)w.submit, (unsigned long long)w.present, w.where,
+                    (unsigned long long)w.cmd, (unsigned long long)w.encoder,
+                    w.async ? " (async compute)" : "", k < t.writers_n ? "encoded before" : "encoded after");
+            PrintWriterInputs(k, 1);
         }
-        if (!shown && t.guest) fprintf(stderr, "[gnm-indirect]   no bound buffer writer over the args in the last 512 writes\n");
+        if (!shown && t.guest) fprintf(stderr, "[gnm-indirect]   no bound buffer writer over the args in the recent writes\n");
     }
 }
 
@@ -15718,6 +15971,9 @@ bool CapIndirectArgs(const GnmComputeSink& enc, id<MTLBuffer> ab, uint64_t off, 
     const uint32_t tag = g_cap_tag_n++;
     CapTag& t = g_cap_tags[tag % 1024];
     t = {r ? r->addr : 0, r ? r->indirect_addr : 0, S.submit_idx, S.present_idx, g_writers_n, r ? r->queue : "", gate};
+    t.where = enc.raw ? "re-run queue" : WriterWhere();
+    t.cmd = S.cmd_index;
+    t.encoder = S.be->EncoderSerial();
     const uint32_t params[2] = {g_indirect_cap, tag};
     id<MTLBuffer> cb = nil;
     size_t coff = 0;
@@ -15761,6 +16017,8 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
         S.be->SetComputePipeline(pso);
     gcn_push_data push = MakePushData(regs);
     BindCtx bc{&regs, r.indirect_addr ? 1024u : r.dim_x * r.dim_y * r.dim_z};
+    bc.snaps = &r.snaps;
+    bc.table_snap = r.table_snap;
     if (!r.indirect_addr)
         bc.loop_budget = ps4gnm::LoopBudgetFor((uint64_t)r.dim_x * r.dim_y * r.dim_z * tg.width * tg.height * tg.depth);
     Binder b{.stage = Stage::Compute, .raw = forced, .serial = serial, .textures_out = tex_out, .textures_in = tex_in};
@@ -15773,6 +16031,16 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
         NoteSkip(SkipReason::CsBind);
         return false;
     }
+    if (FlashDetectOn() && !forced)
+        for (uint32_t i = 0; i < r.img.img.size() && i < r.cs->imgs.size(); ++i)
+            if (r.img.ok[i] && r.cs->imgs[i].is_storage && r.img.img[i].valid) {
+                uint64_t sampled[6] = {};
+                uint8_t ns = 0;
+                for (uint32_t j = 0; j < r.img.img.size() && ns < 6; ++j)
+                    if (j != i && r.img.ok[j] && r.img.img[j].valid && !r.cs->imgs[j].is_storage)
+                        sampled[ns++] = r.img.img[j].address;
+                NoteFinalDraw(r.img.img[i].address, r.addr, sampled, ns, &r.snaps);
+            }
     if (!forced && (S.be->OpenEncoder() != GnmEncoder::Compute || S.be->EncoderSerial() != serial)) {
         // hazard flush inside BindStage
         ComputeEncoder();
@@ -15889,6 +16157,7 @@ GnmComputeSink GmEncoder(GmTarget& t) {
         }
         t.cb = [g_gmem.queue2 commandBuffer];
         t.cb.label = @"guest memory re-run";
+        GnmWatchFailures(t.cb, "guest memory re-run");
         t.enc = [t.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     }
     return GnmComputeSink{S.be.get(), t.enc};
@@ -16559,6 +16828,7 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
         if (cap::g_pass) cap::NoteStage("cs", cs, ud);
         r.flat = S.flat_scratch[2];
         r.reads = S.flat_reads[2];
+        SnapInputs(cs, r.flat, &r.snaps);
         DecodeStageImages(cs, r.flat, &r.img);
         r.cs = cs;
         r.dim_x = dim_x;
@@ -16808,6 +17078,12 @@ id<MTLTexture> AsyncSnapRead(const ImageDesc& img) {
     e->armed = true;
     e->last_read = S.present_idx;
     if (!e->valid || !e->copy || e->taken + 3 < S.present_idx) return nil;
+    if (e->taken + 1 < S.present_idx) {
+        static int stale_logged = 0;
+        if (stale_logged++ < 400)
+            fprintf(stderr, "[gnm-asnap] present %llu: the compute ring reads the copy of 0x%llx taken at present %llu\n",
+                    (unsigned long long)S.present_idx, (unsigned long long)e->addr, (unsigned long long)e->taken);
+    }
     if (!e->used_logged) {
         e->used_logged = true;
         fprintf(stderr, "[gnm-asnap] 0x%llx: the compute ring reads the copy (fix 42)\n", (unsigned long long)e->addr);
@@ -16948,11 +17224,11 @@ void DiagImplausibleImages(const DispatchRec& r) {
         GnmPendingWrites::Range hit{};
         const bool pend = S.pending_writes.Overlaps(rd[0], rd[1], &hit);
         int writers = 0;
-        for (uint64_t k = g_writers_n; k-- > 0 && k + 512 > g_writers_n;) {
-            const RecentWriter& w = g_writers[k % 512];
+        for (uint64_t k = g_writers_n; k-- > 0 && k + kWriters > g_writers_n;) {
+            const RecentWriter& w = g_writers[k % kWriters];
             if (w.lo < rd[0] + rd[1] && rd[0] < w.hi) writers++;
         }
-        fprintf(stderr, "[gnm-stale]   SRT read 0x%llx+0x%llx: %s, %d bound-buffer writer(s) in the last 512 writes\n",
+        fprintf(stderr, "[gnm-stale]   SRT read 0x%llx+0x%llx: %s, %d bound-buffer writer(s) in the recent writes\n",
                 (unsigned long long)rd[0], (unsigned long long)rd[1],
                 pend ? "overlaps a pending GPU write" : "no pending GPU write known", writers);
     }
@@ -16989,6 +17265,26 @@ void DispatchEncode(DispatchRec*& rp) {
         cap::SetSkipped(kCapFlatHazardSkip);
         NoteSkip(SkipReason::CsTableHazard);
         return;
+    }
+    // Copies of surfaces of other dimensions it samples are made before its encoding starts, on the
+    // main command buffer after the work encoded so far: made while it is bound (an encoder open),
+    // a copy goes to the upload command buffer, which runs before the open main one, and missed
+    // what that one drew into the surface this frame (the final composite's overlay a frame or more
+    // old: flashes of an earlier picture). PS4_GNM_ALIAS_COPY_FIRST=0: not.
+    static const bool alias_first = [] {
+        const char* e = getenv("PS4_GNM_ALIAS_COPY_FIRST");
+        return !e || *e != '0';
+    }();
+    if (alias_first && S.tex && r.queue_kind == kQueueGfx && S.be->Target() == GnmCmdTarget::Main && !g_gms.chain_open) {
+        bool need = false;
+        for (uint32_t i = 0; i < r.img.img.size() && i < cs->imgs.size() && !need; ++i)
+            need = r.img.ok[i] && !cs->imgs[i].is_storage && !cs->imgs[i].is_depth && S.tex->MayAliasCopy(r.img.img[i]);
+        if (need) {
+            EndEncoders();
+            for (uint32_t i = 0; i < r.img.img.size() && i < cs->imgs.size(); ++i)
+                if (r.img.ok[i] && !cs->imgs[i].is_storage && !cs->imgs[i].is_depth && S.tex->MayAliasCopy(r.img.img[i]))
+                    SampledTexture(r.img.img[i]);
+        }
     }
     DiagImplausibleImages(r);
     // asynchronous compute: a compute-ring job, and what Main and Upload held before its preparation
@@ -17576,6 +17872,370 @@ bool Present(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, 
     return true;
 }
 
+// PS4_FLASH_DETECT=1 (debug): a few rows of every shown frame are read back and the share of
+// lit pixels in them kept; a short run of nearly black frames between lit ones (a flash, not a
+// fade) is logged with the frames' display buffers, so its cause can be told from the log.
+struct FlashDetect {
+    static constexpr uint32_t kRows = 8, kMaxRun = 8;
+    std::mutex mu;
+    double last_lit = 0.0;
+    uint64_t run_first = 0, run_len = 0, flashes = 0;
+    double run_t0 = 0.0;
+    uint64_t run_addr[kMaxRun] = {};
+    bool run_held[kMaxRun] = {};
+    // the last two frames' mean colour (0-255) and display buffers, for one-frame spikes of any colour
+    double prev_rgb[2][3] = {};
+    uint64_t prev_seq[2] = {}, prev_addr[2] = {}, frames = 0, spikes = 0;
+    // what each recent frame was presented from: the GPU texture at the display buffer, its write
+    // order (ColorTargetVersion; 0: none, or guest memory newer than it), the work encoded by then
+    struct Src {
+        uint64_t seq = 0, addr = 0, write_order = 0, works = 0, present = 0;
+        const void* tex = nullptr;
+        bool guest = false;
+    };
+    Src src[16];
+    // the draws into display buffers per present: pixel shader and its first read buffers' dwords
+    struct FinalDraw {
+        uint64_t ps = 0;
+        uint8_t n = 0;
+        uint64_t addr[3] = {};
+        uint32_t v[3][4] = {};
+        uint8_t ns = 0;
+        uint64_t sampled[6] = {};
+        const void* tex[6] = {};
+        uint64_t order[6] = {};
+        std::vector<uint32_t> snaps; // the dispatch's CP copies (SnapInputs layout)
+        id<MTLTexture> texs[6];     // the sampled textures themselves (read back at the present)
+    };
+    // what the last final draw's inputs held at the frame's present: the mean byte of a middle row
+    // of each sampled texture, and the first dwords of each read buffer
+    struct Inputs {
+        uint64_t seq = ~0ull;
+        uint8_t nt = 0, nb = 0;
+        double mean[6] = {};
+        uint32_t fmt[6] = {};
+        uint32_t buf[3][4] = {};
+    };
+    Inputs inputs[16];
+    static uint32_t BytesPerPixel(MTLPixelFormat f) {
+        switch (f) {
+        case MTLPixelFormatR8Unorm: return 1;
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: return 2;
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRG11B10Float:
+        case MTLPixelFormatR32Float: case MTLPixelFormatRG16Float: case MTLPixelFormatR32Uint: case MTLPixelFormatRGB9E5Float:
+            return 4;
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA16Unorm: return 8;
+        case MTLPixelFormatRGBA32Float: return 16;
+        default: return 0;
+        }
+    }
+    void PrintInputs(uint64_t seq) const {
+        const Inputs& in = inputs[seq % 16];
+        if (in.seq != seq) return;
+        char line[512];
+        int at = snprintf(line, sizeof(line), "[flash]     seq %llu inputs:", (unsigned long long)seq);
+        for (uint8_t i = 0; i < in.nt; ++i) at += snprintf(line + at, sizeof(line) - at, " tex%u(fmt %u) %.1f", i, in.fmt[i], in.mean[i]);
+        for (uint8_t i = 0; i < in.nb; ++i)
+            at += snprintf(line + at, sizeof(line) - at, " | buf%u %08x %08x %08x %08x", i, in.buf[i][0], in.buf[i][1],
+                           in.buf[i][2], in.buf[i][3]);
+        fprintf(stderr, "%s\n", line);
+    }
+    struct FinalFrame {
+        uint64_t present = ~0ull;
+        std::vector<FinalDraw> draws;
+    };
+    FinalFrame finals[16];
+    // PS4_FLASH_DUMP_DIR=<dir>: every frame is also copied whole into one of 8 buffers; a flagged
+    // spike writes the frames before, of and after it there as .bmp (at most 30 spikes)
+    static const char* DumpDir() {
+        static const char* d = getenv("PS4_FLASH_DUMP_DIR");
+        return d;
+    }
+    id<MTLBuffer> frames_buf[8] = {};
+    uint64_t frames_seq[8] = {};
+    uint32_t fw = 0, fh = 0;
+    int dumps = 0;
+    void DumpFrame(uint64_t seq, const char* tag) {
+        const int k = (int)(seq % 8);
+        if (!frames_buf[k] || frames_seq[k] != seq || !fw) return;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/flash_%06llu_%s.bmp", DumpDir(), (unsigned long long)seq, tag);
+        FILE* f = fopen(path, "wb");
+        if (!f) return;
+        const uint32_t row = fw * 4, size = 54 + row * fh;
+        uint8_t h[54] = {'B', 'M'};
+        memcpy(h + 2, &size, 4);
+        const uint32_t off = 54, hs = 40, planes_bpp = 1u | (32u << 16);
+        const int32_t w = (int32_t)fw, hh = -(int32_t)fh; // top-down
+        memcpy(h + 10, &off, 4);
+        memcpy(h + 14, &hs, 4);
+        memcpy(h + 18, &w, 4);
+        memcpy(h + 22, &hh, 4);
+        memcpy(h + 26, &planes_bpp, 4);
+        fwrite(h, 1, 54, f);
+        fwrite(frames_buf[k].contents, 1, (size_t)row * fh, f);
+        fclose(f);
+    }
+    uint64_t display[4] = {};
+    void NoteFinalDraw(uint64_t present, uint64_t rt, uint64_t ps, uint8_t n, const uint64_t (*reads)[2],
+                       const uint32_t (*vals)[4], const uint64_t* sampled, uint8_t ns,
+                       const std::vector<uint32_t>* snaps = nullptr) {
+        std::lock_guard<std::mutex> lk(mu);
+        bool shown = false;
+        for (uint64_t d : display) shown |= d && d == rt;
+        if (!shown) return;
+        FinalFrame& f = finals[present % 16];
+        if (f.present != present) f.present = present, f.draws.clear();
+        if (f.draws.size() >= 24) return;
+        FinalDraw d;
+        d.ps = ps;
+        d.n = std::min<uint8_t>(n, 3);
+        for (uint8_t i = 0; i < d.n; ++i) d.addr[i] = reads[i][0], memcpy(d.v[i], vals[i], 16);
+        d.ns = std::min<uint8_t>(g_bind_ntex, 6);
+        for (uint8_t i = 0; i < d.ns; ++i) {
+            d.texs[i] = g_bind_tex[i].tex;
+            d.sampled[i] = g_bind_tex[i].addr;
+            d.tex[i] = (__bridge const void*)g_bind_tex[i].tex;
+            d.order[i] = S.tex ? S.tex->ColorTargetVersion(g_bind_tex[i].addr, g_bind_tex[i].tex).first : 0;
+        }
+        (void)sampled, (void)ns;
+        if (snaps) d.snaps = *snaps;
+        f.draws.push_back(d);
+    }
+    // The dwords of the CP copies of the shader's constants that differ from those of the frame before.
+    void PrintFinalDiff(uint64_t present) const {
+        const FinalFrame& f = finals[present % 16];
+        const FinalFrame& g = finals[(present + 15) % 16];
+        if (f.present != present || g.present != present - 1) return;
+        for (const FinalDraw& d : f.draws)
+            for (const FinalDraw& e : g.draws) {
+                if (e.ps != d.ps) continue;
+                for (size_t a = 0, b = 0; a + 4 <= d.snaps.size() && b + 4 <= e.snaps.size();
+                     a += 4 + d.snaps[a + 3] / 4, b += 4 + e.snaps[b + 3] / 4) {
+                    char line[1024];
+                    int at = snprintf(line, sizeof(line), "[flash]     present %llu shader 0x%llx buffer %u (%u bytes) differs at:",
+                                      (unsigned long long)present, (unsigned long long)d.ps, d.snaps[a], d.snaps[a + 3]);
+                    int n = 0;
+                    const uint32_t words = std::min(d.snaps[a + 3], e.snaps[b + 3]) / 4;
+                    for (uint32_t w = 0; w < words && at < (int)sizeof(line) - 40; ++w)
+                        if (d.snaps[a + 4 + w] != e.snaps[b + 4 + w] && n++ < 24) {
+                            float fv, fo;
+                            memcpy(&fv, &d.snaps[a + 4 + w], 4);
+                            memcpy(&fo, &e.snaps[b + 4 + w], 4);
+                            at += snprintf(line + at, sizeof(line) - at, " [%u] %g (was %g)", w, fv, fo);
+                        }
+                    if (n) fprintf(stderr, "%s%s\n", line, n > 24 ? " ..." : "");
+                }
+                break;
+            }
+    }
+    void PrintFinal(uint64_t present) const {
+        const FinalFrame& f = finals[present % 16];
+        if (f.present != present) return;
+        for (const FinalDraw& d : f.draws) {
+            char line[768];
+            int at = snprintf(line, sizeof(line), "[flash]     present %llu shader 0x%llx", (unsigned long long)present,
+                              (unsigned long long)d.ps);
+            for (uint8_t i = 0; i < d.n && at < (int)sizeof(line); ++i)
+                at += snprintf(line + at, sizeof(line) - at, " | 0x%llx: %08x %08x %08x %08x", (unsigned long long)d.addr[i],
+                               d.v[i][0], d.v[i][1], d.v[i][2], d.v[i][3]);
+            for (uint8_t i = 0; i < d.ns && at < (int)sizeof(line); ++i)
+                at += snprintf(line + at, sizeof(line) - at, "%s0x%llx=%p@%llu", i ? ", " : " | samples ",
+                               (unsigned long long)d.sampled[i], d.tex[i], (unsigned long long)d.order[i]);
+            fprintf(stderr, "%s\n", line);
+        }
+    }
+    void Record(uint64_t seq, uint64_t addr, const void* tex, uint64_t write_order, uint64_t works, bool guest) {
+        std::lock_guard<std::mutex> lk(mu);
+        src[seq % 16] = {seq, addr, write_order, works, S.present_idx, tex, guest};
+        bool known = false;
+        for (uint64_t d : display) known |= d == addr;
+        if (!known) display[seq % 4] = addr;
+    }
+    void PrintSrc(uint64_t seq) const {
+        const Src& r = src[seq % 16];
+        if (r.seq != seq) return;
+        fprintf(stderr, "[flash]   seq %llu (present %llu) from %s 0x%llx: texture %p write order %llu, draws+dispatches %llu\n",
+                (unsigned long long)seq, (unsigned long long)r.present, r.guest ? "guest memory" : "GPU target", (unsigned long long)r.addr, r.tex,
+                (unsigned long long)r.write_order, (unsigned long long)r.works);
+    }
+
+    static bool On() {
+        static const bool on = getenv("PS4_FLASH_DETECT") != nullptr;
+        return on;
+    }
+    // A frame whose mean colour differs from both its neighbours while they match each other.
+    void NoteColour(uint64_t seq, uint64_t addr, const double rgb[3]) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (frames++ >= 2) {
+            const double* a = prev_rgb[0]; // two frames back
+            const double* m = prev_rgb[1]; // the middle frame
+            double am = 0, mb = 0, ab = 0;
+            for (int c = 0; c < 3; ++c) {
+                am = std::max(am, fabs(a[c] - m[c]));
+                mb = std::max(mb, fabs(m[c] - rgb[c]));
+                ab = std::max(ab, fabs(a[c] - rgb[c]));
+            }
+            if (am > 40 && mb > 40 && ab < 12 && spikes++ < 200) {
+                fprintf(stderr, "[flash] one-frame colour spike seq %llu (display buffer 0x%llx): mean rgb %.0f %.0f %.0f "
+                                "between %.0f %.0f %.0f and %.0f %.0f %.0f\n",
+                        (unsigned long long)prev_seq[1], (unsigned long long)prev_addr[1], m[0], m[1], m[2], a[0], a[1],
+                        a[2], rgb[0], rgb[1], rgb[2]);
+                for (uint64_t k = prev_seq[1] >= 3 ? prev_seq[1] - 3 : 0; k <= seq; ++k) PrintSrc(k);
+                for (uint64_t k = prev_seq[1] >= 2 ? prev_seq[1] - 2 : 0; k <= seq; ++k) PrintInputs(k);
+                if (DumpDir() && dumps++ < 30) {
+                    DumpFrame(prev_seq[0], "a_before");
+                    DumpFrame(prev_seq[1], "b_flash");
+                    DumpFrame(seq, "c_after");
+                }
+                const Src& sp = src[prev_seq[1] % 16];
+                if (sp.seq == prev_seq[1])
+                    for (uint64_t pr = sp.present >= 1 ? sp.present - 1 : 0; pr <= sp.present + 1; ++pr) PrintFinal(pr);
+                if (sp.seq == prev_seq[1]) PrintFinalDiff(sp.present), PrintFinalDiff(sp.present + 1);
+            }
+        }
+        memcpy(prev_rgb[0], prev_rgb[1], sizeof(prev_rgb[0]));
+        memcpy(prev_rgb[1], rgb, sizeof(prev_rgb[1]));
+        prev_seq[0] = prev_seq[1], prev_seq[1] = seq;
+        prev_addr[0] = prev_addr[1], prev_addr[1] = addr;
+    }
+    void Note(uint64_t seq, uint64_t addr, bool held, double lit) {
+        std::lock_guard<std::mutex> lk(mu);
+        const double now = CFAbsoluteTimeGetCurrent();
+        if (lit < 0.02) {
+            if (run_len == 0 && last_lit < 0.25) return; // dark after dark: a fade or a black screen
+            if (run_len == 0) run_first = seq, run_t0 = now;
+            if (run_len < kMaxRun) run_addr[run_len] = addr, run_held[run_len] = held;
+            run_len++;
+            return;
+        }
+        if (run_len && run_len <= kMaxRun && lit >= 0.25) {
+            char frames[kMaxRun * 32] = "";
+            size_t at = 0;
+            for (uint64_t i = 0; i < run_len && at < sizeof(frames); ++i)
+                at += snprintf(frames + at, sizeof(frames) - at, "%s0x%llx%s", i ? ", " : "",
+                               (unsigned long long)run_addr[i], run_held[i] ? " held" : "");
+            if (flashes++ < 200)
+                fprintf(stderr,
+                        "[flash] %llu dark frame(s) seq %llu-%llu (%.0f ms) between lit ones (%.0f%% then %.0f%% lit; "
+                        "next 0x%llx): display buffers %s\n",
+                        (unsigned long long)run_len, (unsigned long long)run_first,
+                        (unsigned long long)(run_first + run_len - 1), (now - run_t0) * 1e3, last_lit * 100,
+                        lit * 100, (unsigned long long)addr, frames);
+        }
+        run_len = 0;
+        last_lit = lit;
+    }
+    // Reads kRows rows of dst (BGRA8) behind the work encoded so far.
+    void Sample(id<MTLDevice> dev, id<MTLTexture> dst, uint64_t seq, uint64_t addr, bool held) {
+        if (!dst || dst.pixelFormat != MTLPixelFormatBGRA8Unorm) return;
+        const uint32_t w = (uint32_t)dst.width, h = (uint32_t)dst.height;
+        id<MTLBuffer> rows = [dev newBufferWithLength:(NSUInteger)kRows * w * 4 options:MTLResourceStorageModeShared];
+        if (!rows) return;
+        S.be->BeginCopies();
+        for (uint32_t i = 0; i < kRows; ++i)
+            S.be->CopyTextureToBuffer(dst, MTLSizeMake(w, 1, 1), rows, (uint64_t)w * 4, (uint64_t)i * w * 4, 0,
+                                      MTLOriginMake(0, h * (i + 1) / (kRows + 1), 0));
+        // the final draw's inputs as they are now (after the frame's work)
+        id<MTLBuffer> inb = nil;
+        uint32_t in_off[9] = {}, in_len[9] = {};
+        Inputs in;
+        in.seq = seq;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const FinalFrame& f = finals[S.present_idx % 16];
+            const FinalDraw* d = f.present == S.present_idx && !f.draws.empty() ? &f.draws.back() : nullptr;
+            if (d) {
+                uint32_t total = 0;
+                for (uint8_t i = 0; i < d->ns && in.nt < 6; ++i) {
+                    id<MTLTexture> t = d->texs[i];
+                    const uint32_t bpp = t ? BytesPerPixel(t.pixelFormat) : 0;
+                    if (!bpp || t.sampleCount > 1 ||
+                        (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray))
+                        continue;
+                    in_off[in.nt] = total;
+                    in_len[in.nt] = (uint32_t)t.width * bpp;
+                    in.fmt[in.nt] = (uint32_t)t.pixelFormat;
+                    total += (in_len[in.nt] + 255) & ~255u;
+                    in.nt++;
+                }
+                in.nb = d->n;
+                for (uint8_t i = 0; i < d->n; ++i) in_off[6 + i] = total, total += 256;
+                if (total) inb = [dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+                if (inb) {
+                    uint8_t k = 0;
+                    for (uint8_t i = 0; i < d->ns && k < in.nt; ++i) {
+                        id<MTLTexture> t = d->texs[i];
+                        if (!t || (uint32_t)t.pixelFormat != in.fmt[k] || BytesPerPixel(t.pixelFormat) == 0 ||
+                            t.sampleCount > 1 || (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray))
+                            continue;
+                        S.be->CopyTextureToBuffer(t, MTLSizeMake(t.width, 1, 1), inb, in_len[k], in_off[k], 0,
+                                                  MTLOriginMake(0, t.height / 2, 0));
+                        k++;
+                    }
+                    in.nt = k;
+                    for (uint8_t i = 0; i < d->n; ++i) {
+                        id<MTLBuffer> gb = nil;
+                        uint64_t goff = 0;
+                        if (d->addr[i] == ~0ull || !GuestBuffer(d->addr[i], 16, GuestAccess::Read, &gb, &goff)) continue;
+                        S.be->CopyBuffer(gb, goff, inb, in_off[6 + i], 16);
+                    }
+                }
+            }
+        }
+        if (DumpDir()) {
+            std::lock_guard<std::mutex> lk(mu);
+            const int k = (int)(seq % 8);
+            if (fw != w || fh != h) {
+                for (auto& b : frames_buf) b = nil;
+                fw = w, fh = h;
+            }
+            if (!frames_buf[k]) {
+                frames_buf[k] = [dev newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
+                if (frames_buf[k]) S.be->MakeResident(frames_buf[k], GnmResidencyClass::Builtin);
+            }
+            if (frames_buf[k]) {
+                S.be->CopyTextureToBuffer(dst, MTLSizeMake(w, h, 1), frames_buf[k], (uint64_t)w * 4, 0);
+                frames_seq[k] = seq;
+            }
+        }
+        S.be->EndEncoder();
+        AfterGpu([this, inb, in, in_off, in_len]() mutable {
+            if (inb) {
+                const uint8_t* p = (const uint8_t*)inb.contents;
+                for (uint8_t i = 0; i < in.nt; ++i) {
+                    uint64_t sum = 0;
+                    for (uint32_t b = 0; b < in_len[i]; ++b) sum += p[in_off[i] + b];
+                    in.mean[i] = in_len[i] ? (double)sum / in_len[i] : 0;
+                }
+                for (uint8_t i = 0; i < in.nb; ++i) memcpy(in.buf[i], p + in_off[6 + i], 16);
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            inputs[in.seq % 16] = in;
+        });
+        AfterGpu([this, rows, w, seq, addr, held]() {
+            const uint8_t* p = (const uint8_t*)rows.contents;
+            uint64_t lit = 0, sum[3] = {};
+            for (uint64_t i = 0; i < (uint64_t)kRows * w; ++i) {
+                lit += std::max(p[i * 4], std::max(p[i * 4 + 1], p[i * 4 + 2])) > 16;
+                sum[0] += p[i * 4 + 2], sum[1] += p[i * 4 + 1], sum[2] += p[i * 4]; // BGRA
+            }
+            const double n = (double)kRows * w;
+            const double rgb[3] = {sum[0] / n, sum[1] / n, sum[2] / n};
+            NoteColour(seq, addr, rgb);
+            Note(seq, addr, held, (double)lit / n);
+        });
+    }
+};
+FlashDetect& g_flash = *new FlashDetect;
+namespace {
+bool FlashDetectOn() { return FlashDetect::On(); }
+void NoteFinalDraw(uint64_t rt, uint64_t ps, const uint64_t* sampled, uint8_t nsampled, const std::vector<uint32_t>* snaps) {
+    g_flash.NoteFinalDraw(S.present_idx, rt, ps, g_bind_nreads, g_bind_reads, g_bind_read_val, sampled, nsampled, snaps);
+}
+} // namespace
+
 bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                  uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done) {
     g_present_gen++;
@@ -17670,6 +18330,11 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
             const bool linear = IsLinearVideoOut(pixel_format) && S.present_linear_pso;
             FullscreenPass(*S.be, pd, linear ? S.present_linear_pso : S.present_pso, nil, view);
             LogWork("present");
+            if (FlashDetect::On() && !g_backend_metal4.load(std::memory_order_relaxed)) {
+                const auto ver = src ? S.tex->ColorTargetVersion(addr, src) : std::pair<uint64_t, uint64_t>{};
+                g_flash.Record(seq, addr, (__bridge const void*)src, ver.first, S.n_draws + S.n_dispatches, !src);
+                g_flash.Sample(S.dev, dst, seq, addr, hold);
+            }
             HeldFlip* held = hold ? new HeldFlip{seq, std::move(on_done)} : nullptr;
             ps4_metal_screen_present_op op{};
             if (held && ps4_metal_screen_held_begin((__bridge void*)dst, &HeldFlipDone, held, &op) != 0) {
@@ -17709,6 +18374,11 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 s_capped = capped;
             }
             DiagLinearValues();
+            if (SnapInputsMax() && S.present_idx % 3000 == 0)
+                fprintf(stderr, "[gnm-draw] small read-only inputs bound from the CP's copies: %llu, from guest memory "
+                                "(GPU-written since): %llu\n",
+                        (unsigned long long)g_snap_bound.load(std::memory_order_relaxed),
+                        (unsigned long long)g_snap_live.load(std::memory_order_relaxed));
             static uint32_t s_draws_capped = 0;
             const uint32_t draws_capped = DrawCapCount();
             if (draws_capped != s_draws_capped) {

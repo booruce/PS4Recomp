@@ -357,6 +357,12 @@ static void HandleEventWriteEos(GuestContext *ctx, const uint32_t *p, uint32_t p
     if (payload_dw < 4) return;
     const uint64_t addr = (uint64_t)p[1] | ((uint64_t)(p[2] & 0xFFFFu) << 32);
     const uint32_t command = (p[2] >> 29) & 0x7u;
+    if (command != 2) {
+        static std::atomic<int> seen{0};
+        if (seen.fetch_add(1, std::memory_order_relaxed) < 8)
+            fprintf(stderr, "[ps4-gnm] EVENT_WRITE_EOS command %u (event 0x%x) addr 0x%llx data 0x%08x: not handled\n", command,
+                    p[0] & 0x3fu, (unsigned long long)addr, payload_dw >= 4 ? p[3] : 0u);
+    }
     if (command == 2) {
         const uint32_t lo = p[3];
         const uint32_t hi = payload_dw >= 5 ? p[4] : 0;

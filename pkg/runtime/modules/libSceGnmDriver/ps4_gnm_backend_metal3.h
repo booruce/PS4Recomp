@@ -180,7 +180,15 @@ private:
         id<MTLComputeCommandEncoder> cenc = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         std::shared_ptr<EncoderTimes::Cmd> times; // PS4_GNM_ENCODER_TIMES
+        // ChainEncoders: updated by each encoder at its end, waited for by the next one, in this
+        // command buffer or a later one of the target (chain_live: updated by an encoder of this
+        // command buffer or of a committed one; chain_dirty: by one of this command buffer;
+        // chain_committed: by a committed one; chain_off: the upload target, not chained)
+        id<MTLFence> chain = nil;
+        bool chain_live = false, chain_dirty = false, chain_committed = false, chain_off = false;
     };
+    void ChainBegin(TargetState& x);
+    void ChainEnd(TargetState& x);
     // ---- The caller's bookkeeping (encoder thread) ----
     struct RecTarget {
         bool cmd_open = false;

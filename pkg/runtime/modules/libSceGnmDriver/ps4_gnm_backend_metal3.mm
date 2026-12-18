@@ -4,6 +4,7 @@
 // command: the method keeps the bookkeeping, Exec runs the Metal calls (at once, or on the replay
 // thread with PS4_GNM_DEFER_METAL=1).
 #include "ps4_gnm_backend_metal3.h"
+#include "ps4_gnm_resources.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -197,6 +198,38 @@ static MTLRenderStages RenderStagesOf(uint32_t s) {
     return r;
 }
 
+// Every encoder of a target waits for the one before it, in its command buffer or in the target's
+// command buffer committed before (PS4_GNM_ENCODER_CHAIN=0: not). Not the upload target: its
+// command buffers are committed before the open main one, so they cannot wait for it.
+// Metal orders encoders only through the resources they use, by MTLBuffer object, and guest memory
+// reaches the GPU through buffers that overlap (windows of several sizes, re-made whenever the
+// guest remaps memory under them): a DMA writing a counter through one window and the dispatch
+// reading it through another ran out of order (garbage indirect dispatch sizes, black frames, GPU
+// hangs), which the windows' access fences (FlushAliasOrders) did not always prevent.
+static bool ChainEncoders() {
+    static const bool on = [] {
+        const char* e = getenv("PS4_GNM_ENCODER_CHAIN");
+        return !e || *e != '0';
+    }();
+    return on;
+}
+
+void Metal3Backend::ChainBegin(TargetState& x) {
+    if (!ChainEncoders() || x.chain_off || !x.chain_live) return;
+    if (x.renc) [x.renc waitForFence:x.chain beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    else if (x.cenc) [x.cenc waitForFence:x.chain];
+    else if (x.blit) [x.blit waitForFence:x.chain];
+}
+
+void Metal3Backend::ChainEnd(TargetState& x) {
+    if (!ChainEncoders() || x.chain_off || !(x.renc || x.cenc || x.blit)) return;
+    if (!x.chain) x.chain = [dev_ newFence];
+    if (x.renc) [x.renc updateFence:x.chain afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    else if (x.cenc) [x.cenc updateFence:x.chain];
+    else [x.blit updateFence:x.chain];
+    x.chain_live = x.chain_dirty = true;
+}
+
 // The Metal calls of one command (the replay thread, or the caller at once).
 void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
     TargetState& x = t_[c.target];
@@ -214,13 +247,13 @@ void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
             x.cmd = [q commandBuffer];
         }
         x.cmd.label = c.o0;
+        x.chain_off = t == GnmCmdTarget::Upload;
+        x.chain_live = x.chain_committed; // a command buffer never committed must not be waited for
+        x.chain_dirty = false;
         if (times_) x.times = times_->Begin();
-        if (t == GnmCmdTarget::Upload)
-            [x.cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                if (done.status == MTLCommandBufferStatusError)
-                    fprintf(stderr, "[gnm-draw] texture upload command buffer failed: %s\n",
-                            done.error.localizedDescription.UTF8String);
-            }];
+        GnmWatchFailures(x.cmd, t == GnmCmdTarget::Upload         ? "texture upload"
+                                : t == GnmCmdTarget::AsyncCompute ? "async compute"
+                                                                  : "main");
         break;
     }
     case Op::CommitUpload:
@@ -235,6 +268,7 @@ void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
         id<MTLCommandBuffer> cb = x.cmd;
         FinishTimes(x, cb);
         x.cmd = nil;
+        x.chain_committed |= x.chain_dirty;
         CommitOn(c.target == (uint8_t)GnmCmdTarget::AsyncCompute ? 1 : 0, cb, c.x,
                  reinterpret_cast<GnmCompletionFn>(c.y), reinterpret_cast<void*>(c.z));
         break;
@@ -285,6 +319,7 @@ void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
             break;
         }
         if (d.label) x.renc.label = d.label;
+        ChainBegin(x);
         break;
     }
     case Op::BeginCompute:
@@ -296,6 +331,7 @@ void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
             x.cenc = [x.cmd computeCommandEncoderWithDescriptor:d];
         } else
             x.cenc = c.flag ? [x.cmd computeCommandEncoder] : [x.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        ChainBegin(x);
         break;
     case Op::BeginCopies:
         if (x.times) {
@@ -304,6 +340,7 @@ void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
             x.blit = [x.cmd blitCommandEncoderWithDescriptor:d];
         } else
             x.blit = [x.cmd blitCommandEncoder];
+        ChainBegin(x);
         break;
     case Op::EndEncoder:
         // EndEncoders (:1671-1679) and every [e endEncoding] / [bl endEncoding]
@@ -313,6 +350,7 @@ void Metal3Backend::Exec(const Cmd& c, const Chunk& k) {
             else if (x.cenc) [x.cenc updateFence:f];
             else if (x.blit) [x.blit updateFence:f];
         }
+        ChainEnd(x);
         if (x.renc) [x.renc endEncoding], x.renc = nil;
         if (x.cenc) [x.cenc endEncoding], x.cenc = nil;
         if (x.blit) [x.blit endEncoding], x.blit = nil;

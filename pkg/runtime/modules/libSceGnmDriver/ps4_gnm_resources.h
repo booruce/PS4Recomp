@@ -40,6 +40,10 @@
 #endif
 
 #include "ps4_gnm_membudget.h"
+
+// Logs cb's failure on the GPU, if it fails, unless it was only discarded because other work
+// failed (the work at fault reports itself); `what` names the work. At most 64 reports.
+void GnmWatchFailures(id<MTLCommandBuffer> cb, const char* what);
 #include "ps4_gnm_capture.h"
 
 namespace ps4gnm {
@@ -944,6 +948,9 @@ public:
     // Find a BC mip chain produced as one RGBA32Uint target per level (one texel per block).
     uint32_t FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                   uint64_t* addrs = nullptr) const;
+    // Whether sampling img may copy a GPU color surface of other dimensions at its address that was
+    // written since its copy was made (GetTextureImpl's "different dimensions" path). Conservative.
+    bool MayAliasCopy(const ImageDesc& img) const;
     // Version of a GPU-owned color surface for derived copies; zero means it cannot be reused.
     std::pair<uint64_t, uint64_t> ColorTargetVersion(uint64_t address, id<MTLTexture> tex) const;
     id<MTLTexture> FindDepthTarget(uint64_t address) const;
