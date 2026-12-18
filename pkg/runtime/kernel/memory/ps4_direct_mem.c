@@ -24,6 +24,51 @@ typedef struct DirectMemBlock {
 
 static DirectMemBlock *g_direct_blocks = NULL;
 static pthread_mutex_t g_direct_mutex = PTHREAD_MUTEX_INITIALIZER;
+// Hints into the blocks (address order), under g_direct_mutex; each only shortens walks:
+// g_first_free: no free block lies before it (NULL: start at the head); g_finger: the block the
+// last dm_seek found. A block is freed only where neighbouring free blocks merge (and at
+// destroy), which moves both hints off it.
+static DirectMemBlock *g_first_free = NULL, *g_finger = NULL;
+
+// The last block starting at or before addr (the head if none), from g_finger. Caller holds
+// g_direct_mutex.
+static DirectMemBlock *dm_seek(off_t addr) {
+    DirectMemBlock *b = g_finger ? g_finger : g_direct_blocks;
+    while (b && b->prev && b->phys_offset > addr) b = b->prev;
+    while (b && b->next && b->next->phys_offset <= addr) b = b->next;
+    if (b) g_finger = b;
+    return b;
+}
+
+// PS4_VM_CHECK_ORDER=1 (debug): the blocks are in address order, without neighbouring free
+// blocks, and none is free before g_first_free (what the shortened walks rely on). Caller holds
+// g_direct_mutex.
+static void dm_check(const char *where) {
+    static int check = -1, reported = 0;
+    if (check < 0) check = getenv("PS4_VM_CHECK_ORDER") != NULL;
+    if (!check || reported >= 10) return;
+    bool before_hint = g_first_free != NULL;
+    for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
+        if (b == g_first_free) before_hint = false;
+        const char *bad = b->next && b->phys_offset + (off_t)b->size > b->next->phys_offset ? "order"
+                        : b->next && b->is_free && b->next->is_free                         ? "free neighbours"
+                        : before_hint && b->is_free                                        ? "free before the hint"
+                        : b->next && b->next->prev != b                                     ? "back link"
+                                                                                            : NULL;
+        if (bad) {
+            reported++;
+            fprintf(stderr, "[ps4-mem] CHECK after %s: %s at block 0x%llx+0x%zx\n", where, bad,
+                    (unsigned long long)b->phys_offset, b->size);
+            return;
+        }
+    }
+}
+
+// Before `gone` (merged into `into`, its predecessor) is freed: the hints move to `into`.
+static void dm_forget(DirectMemBlock *gone, DirectMemBlock *into) {
+    if (g_first_free == gone) g_first_free = into;
+    if (g_finger == gone) g_finger = into;
+}
 
 // ---------------------------------------------------------------------------------
 // Physical backing for direct memory. Every direct-memory page lives at
@@ -270,6 +315,7 @@ int ps4_direct_mem_init(void) {
         g_direct_blocks->mapped_guest_vaddr = 0;
         g_direct_blocks->next = NULL;
         g_direct_blocks->prev = NULL;
+        g_first_free = g_finger = g_direct_blocks;
         g_direct_inited = 1;
         dm_phys_init();
     }
@@ -286,6 +332,7 @@ void ps4_direct_mem_destroy(void) {
         curr = next;
     }
     g_direct_blocks = NULL;
+    g_first_free = g_finger = NULL;
     g_direct_inited = 0;
     pthread_mutex_unlock(&g_direct_mutex);
 }
@@ -317,7 +364,6 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
     (void)type;
     printf("[ps4-mem] sceKernelAllocateDirectMemory: start=0x%llx end=0x%llx len=%zu (%.2f MB) align=%zu type=%d\n",
            (unsigned long long)searchStart, (unsigned long long)searchEnd, length, (double)length / (1024.0 * 1024.0), alignment, type);
-    fflush(stdout);
 
     if (!physAddrOut || length == 0 || searchStart < 0 || searchEnd < 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
 #if defined(__APPLE__)
@@ -334,7 +380,7 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
     pthread_mutex_lock(&g_direct_mutex);
     DirectMemBlock *best = NULL;
     size_t alloc_start = 0;
-    for (DirectMemBlock *curr = g_direct_blocks; curr; curr = curr->next) {
+    for (DirectMemBlock *curr = g_first_free ? g_first_free : g_direct_blocks; curr; curr = curr->next) {
         if (!curr->is_free) continue;
         const size_t block_start = (size_t)curr->phys_offset, block_end = block_start + curr->size;
         const size_t from = block_start > (size_t)searchStart ? block_start : (size_t)searchStart;
@@ -385,7 +431,10 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
 
     best->is_free = 0;
     best->memory_type = type;
+    // the first free block was taken: what is left of it (front, then back), or what follows
+    if (g_first_free == best) g_first_free = pad_block ? pad_block : best->next;
     *physAddrOut = best->phys_offset;
+    dm_check("allocate");
     pthread_mutex_unlock(&g_direct_mutex);
 
     return 0;
@@ -406,17 +455,13 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
     ps4_direct_mem_init();
 
     pthread_mutex_lock(&g_direct_mutex);
-    DirectMemBlock *curr = g_direct_blocks;
+    // Any sub-range of an allocated block may be mapped (not only its start): the block holding
+    // physAddr (blocks do not overlap).
+    DirectMemBlock *curr = dm_seek(physAddr);
     DirectMemBlock *found = NULL;
-    while (curr) {
-        // Any sub-range of an allocated block may be mapped (not only its start).
-        if (!curr->is_free && physAddr >= curr->phys_offset &&
-            (uint64_t)physAddr + length <= (uint64_t)curr->phys_offset + curr->size) {
-            found = curr;
-            break;
-        }
-        curr = curr->next;
-    }
+    if (curr && !curr->is_free && physAddr >= curr->phys_offset &&
+        (uint64_t)physAddr + length <= (uint64_t)curr->phys_offset + curr->size)
+        found = curr;
 
     if (!found) {
         fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory: physAddr 0x%llx (len 0x%zx) not in an allocated block!\n", (unsigned long long)physAddr, length);
@@ -471,8 +516,8 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
 // Splits the block holding phys at phys, so that a block starts there. Caller holds
 // g_direct_mutex. False when out of memory.
 static bool dm_split_at(off_t phys) {
-    for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
-        if (phys <= b->phys_offset || phys >= b->phys_offset + (off_t)b->size) continue;
+    for (DirectMemBlock *b = dm_seek(phys); b && b->phys_offset < phys; b = b->next) {
+        if (phys >= b->phys_offset + (off_t)b->size) continue;
         DirectMemBlock *tail = (DirectMemBlock *)calloc(1, sizeof(*tail));
         if (!tail) return false;
         *tail = *b;
@@ -501,7 +546,7 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
     pthread_mutex_lock(&g_direct_mutex);
     if (checked) {
         off_t cursor = start;
-        for (DirectMemBlock *b = g_direct_blocks; b && cursor < end; b = b->next) {
+        for (DirectMemBlock *b = dm_seek(start); b && cursor < end; b = b->next) {
             const off_t bend = b->phys_offset + (off_t)b->size;
             if (bend <= cursor) continue;
             if (b->phys_offset > cursor || b->is_free) break;
@@ -543,8 +588,8 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
         pthread_mutex_unlock(&g_direct_mutex);
         return 0x8002000c; // ENOMEM
     }
-    for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
-        if (b->phys_offset >= start && b->phys_offset < end && !b->is_free) {
+    for (DirectMemBlock *b = dm_seek(start); b && b->phys_offset < end; b = b->next) {
+        if (b->phys_offset >= start && !b->is_free) {
             // Fresh pages give the memory back to the host (madvise(MADV_DONTNEED) does not on
             // macOS). No guest range maps them any more.
             if (g_phys_base && (uint64_t)b->phys_offset + b->size <= g_phys_size &&
@@ -554,20 +599,26 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
                         (unsigned long long)b->phys_offset, b->size, errno);
             b->is_free = 1;
             b->mapped_guest_vaddr = 0;
+            if (!g_first_free || b->phys_offset < g_first_free->phys_offset) g_first_free = b;
         }
     }
-    // Coalesce neighbouring free blocks.
-    for (DirectMemBlock *b = g_direct_blocks; b && b->next;) {
+    // Coalesce neighbouring free blocks: only the released range and its neighbours can have
+    // any (everywhere else they were merged when they became free).
+    DirectMemBlock *from = dm_seek(start);
+    if (from && from->prev) from = from->prev;
+    for (DirectMemBlock *b = from; b && b->next && b->phys_offset <= end;) {
         DirectMemBlock *next = b->next;
         if (b->is_free && next->is_free) {
             b->size += next->size;
             b->next = next->next;
             if (next->next) next->next->prev = b;
+            dm_forget(next, b);
             free(next);
         } else {
             b = next;
         }
     }
+    dm_check("release");
     pthread_mutex_unlock(&g_direct_mutex);
     return 0;
 }

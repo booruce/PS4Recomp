@@ -22,6 +22,9 @@
 #endif
 #if defined(__arm64__) || defined(__aarch64__)
 #include <arm_neon.h>
+
+// The extent the last vm_seek found (see vm_seek).
+static GuestVMExtent *g_vm_finger = NULL;
 #endif
 
 recomp_fn_t **g_dispatch_l1[DISPATCH_LEVEL_SIZE] = {0};
@@ -538,15 +541,18 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     stack_extent->is_free = false;
     stack_extent->prot = PROT_READ | PROT_WRITE;
     strncpy(stack_extent->name, "main_stack", sizeof(stack_extent->name) - 1);
-    GuestVMExtent *tail = ctx->vm_extents;
-    while (tail && tail->next)
-      tail = tail->next;
-    if (tail) {
-      tail->next = stack_extent;
-      stack_extent->prev = tail;
-    } else {
+    // in address order, as every walk of the extents expects (below the pool area)
+    GuestVMExtent *after = NULL;
+    for (GuestVMExtent *e = ctx->vm_extents; e && e->addr < stack_extent->addr; e = e->next)
+      after = e;
+    stack_extent->prev = after;
+    stack_extent->next = after ? after->next : ctx->vm_extents;
+    if (stack_extent->next)
+      stack_extent->next->prev = stack_extent;
+    if (after)
+      after->next = stack_extent;
+    else
       ctx->vm_extents = stack_extent;
-    }
   }
 
   ctx->thread_id = 1000;
@@ -996,6 +1002,7 @@ void recomp_free_runtime(GuestContext *ctx) {
     munmap(ctx->mem_base, ctx->mem_size);
   }
   GuestVMExtent *ext = ctx->vm_extents;
+  g_vm_finger = NULL;
   while (ext) {
     GuestVMExtent *next = ext->next;
     free(ext);
@@ -1206,6 +1213,50 @@ void recomp_unwind_to(GuestContext *ctx, uint64_t target_ip) {
           (unsigned long long)target_ip);
   abort();
 }
+// The extent the last vm_seek found (under vm_mutex; one process's extents): walks start near
+// it instead of at the head. Extents are freed only where neighbours merge (vm_forget moves it
+// off them) and at teardown (g_vm_finger is defined near the top: teardown resets it).
+
+// The last extent starting at or before addr (the head if none). Caller holds vm_mutex.
+static GuestVMExtent *vm_seek(GuestContext *proc, uint64_t addr) {
+  GuestVMExtent *e = g_vm_finger ? g_vm_finger : proc->vm_extents;
+  while (e && e->prev && e->addr > addr)
+    e = e->prev;
+  while (e && e->next && e->next->addr <= addr)
+    e = e->next;
+  if (e)
+    g_vm_finger = e;
+  return e;
+}
+
+static void vm_forget(GuestVMExtent *gone, GuestVMExtent *into) {
+  if (g_vm_finger == gone)
+    g_vm_finger = into;
+}
+
+// PS4_VM_CHECK_ORDER=1 (debug): every unlock of the extents checks that they are in address
+// order without overlap, with consistent back links (the walks stop early on that order).
+static void vm_unlock(GuestContext *proc) {
+  static int check = -1;
+  if (check < 0)
+    check = getenv("PS4_VM_CHECK_ORDER") != NULL;
+  if (check) {
+    static int reported = 0;
+    const GuestVMExtent *prev = NULL;
+    for (const GuestVMExtent *e = proc->vm_extents; e; prev = e, e = e->next) {
+      if (e->prev != prev || (prev && prev->addr + prev->size > e->addr)) {
+        if (reported++ < 10)
+          fprintf(stderr, "[ps4-vm] ORDER: extent 0x%llx+0x%llx after 0x%llx+0x%llx (back link %s)\n",
+                  (unsigned long long)e->addr, (unsigned long long)e->size,
+                  prev ? (unsigned long long)prev->addr : 0ULL, prev ? (unsigned long long)prev->size : 0ULL,
+                  e->prev == prev ? "ok" : "wrong");
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&proc->vm_mutex);
+}
+
 
 uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
                                        size_t alignment, int prot, int flags,
@@ -1288,7 +1339,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
       }
       curr = curr->next;
     }
-    pthread_mutex_unlock(&proc->vm_mutex);
+    vm_unlock(proc);
     return (uint64_t)-1;
   }
 
@@ -1296,7 +1347,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
   if (best_aligned_addr > best->addr) {
     GuestVMExtent *prefix = (GuestVMExtent *)calloc(1, sizeof(GuestVMExtent));
     if (!prefix) {
-      pthread_mutex_unlock(&proc->vm_mutex);
+      vm_unlock(proc);
       return (uint64_t)-1;
     }
     prefix->addr = best->addr;
@@ -1343,7 +1394,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
   }
   uint64_t res = best->addr;
   recomp_vm_note_change();
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
   // printed after the unlock: stdout may block, and vm_mutex is also taken by the renderer
   printf("[ps4-vm] recomp_vm_alloc_named_aligned SUCCESS: addr=0x%llx\n",
          (unsigned long long)res);
@@ -1376,18 +1427,17 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
 
   pthread_mutex_lock(&proc->vm_mutex);
 
-  GuestVMExtent *curr = proc->vm_extents;
-  while (curr) {
-    if ((curr->is_free || curr->is_reserved || (curr->name[0] && strstr(curr->name, "reserved"))) &&
-        curr->addr <= aligned_addr &&
-        (curr->addr + curr->size) >= (aligned_addr + aligned_size)) {
-      break;
-    }
+  // Extents are in address order and do not overlap: only the one holding aligned_addr can fit,
+  // and the walk ends there (the name test, a string search, only for that one).
+  GuestVMExtent *curr = vm_seek(proc, aligned_addr);
+  while (curr && curr->addr + curr->size <= aligned_addr)
     curr = curr->next;
-  }
+  if (curr && !(curr->addr <= aligned_addr && (curr->addr + curr->size) >= (aligned_addr + aligned_size) &&
+                (curr->is_free || curr->is_reserved || (curr->name[0] && strstr(curr->name, "reserved")))))
+    curr = NULL;
 
   if (!curr) {
-    pthread_mutex_unlock(&proc->vm_mutex);
+    vm_unlock(proc);
     return (uint64_t)-1;
   }
 
@@ -1400,7 +1450,7 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
   if (aligned_addr > curr->addr) {
     GuestVMExtent *prefix = (GuestVMExtent *)calloc(1, sizeof(GuestVMExtent));
     if (!prefix) {
-      pthread_mutex_unlock(&proc->vm_mutex);
+      vm_unlock(proc);
       return (uint64_t)-1;
     }
     prefix->addr = curr->addr;
@@ -1455,7 +1505,7 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
   }
   recomp_vm_note_change();
 
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
   return aligned_addr;
 }
 
@@ -1467,12 +1517,12 @@ GuestVMExtent *recomp_vm_find(GuestContext *ctx, uint64_t addr) {
   GuestVMExtent *curr = proc->vm_extents;
   while (curr) {
     if (addr >= curr->addr && addr < (curr->addr + curr->size)) {
-      pthread_mutex_unlock(&proc->vm_mutex);
+      vm_unlock(proc);
       return curr;
     }
     curr = curr->next;
   }
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
   return NULL;
 }
 
@@ -1535,7 +1585,7 @@ size_t recomp_vm_unmapped_ranges(GuestContext *ctx, uint64_t (*out)[2], size_t m
     }
     n++;
   }
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
   return n;
 }
 
@@ -1545,8 +1595,8 @@ void ps4_direct_mem_on_unmap(GuestContext *ctx, uint64_t addr, size_t size);
 // halves keep every attribute (name, prot, flags, mtype). Caller holds vm_mutex. Returns false
 // only when memory for the second half is unavailable (nothing is changed then).
 bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at) {
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
-    if (e->is_free || at <= e->addr || at >= e->addr + e->size)
+  for (GuestVMExtent *e = vm_seek(proc, at); e && e->addr < at; e = e->next) { // address order
+    if (e->is_free || at >= e->addr + e->size)
       continue;
     GuestVMExtent *tail = (GuestVMExtent *)calloc(1, sizeof(*tail));
     if (!tail)
@@ -1567,7 +1617,9 @@ bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at) {
 // Merges free extents that touch, for the extents overlapping [start, end] plus one neighbour
 // on each side. Caller holds vm_mutex.
 static void vm_coalesce_free(GuestContext *proc, uint64_t start, uint64_t end) {
-  GuestVMExtent *e = proc->vm_extents;
+  GuestVMExtent *e = vm_seek(proc, start);
+  while (e && e->prev && e->prev->addr + e->prev->size >= start) // the first extent ending at or after start
+    e = e->prev;
   while (e && e->addr + e->size < start)
     e = e->next;
   if (e && e->prev)
@@ -1579,6 +1631,7 @@ static void vm_coalesce_free(GuestContext *proc, uint64_t start, uint64_t end) {
       e->next = n->next;
       if (n->next)
         n->next->prev = e;
+      vm_forget(n, e);
       free(n);
     } else {
       e = n;
@@ -1605,10 +1658,10 @@ int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, 
 
   pthread_mutex_lock(&proc->vm_mutex);
   if (!recomp_vm_split_extent_at(proc, start) || !recomp_vm_split_extent_at(proc, end)) {
-    pthread_mutex_unlock(&proc->vm_mutex);
+    vm_unlock(proc);
     return -1;
   }
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+  for (GuestVMExtent *e = vm_seek(proc, start); e && e->addr < end; e = e->next) { // address order
     if (e->is_free || e->addr < start || e->addr + e->size > end ||
         (!e->is_reserved && strncmp(e->name, "pool_", 5) != 0))
       continue;
@@ -1622,13 +1675,14 @@ int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, 
       e->next = n->next;
       if (n->next)
         n->next->prev = e;
+      vm_forget(n, e);
       free(n);
     } else {
       e = n;
     }
   }
   recomp_vm_note_change();
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
   return 0;
 }
 
@@ -1646,8 +1700,8 @@ int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, 
 // Returns 0, or -1 for bad arguments or when memory for the bookkeeping is unavailable (the
 // extents are then unchanged apart from harmless splits).
 static bool vm_split_any_extent_at(GuestContext *proc, uint64_t at) {
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
-    if (at <= e->addr || at >= e->addr + e->size)
+  for (GuestVMExtent *e = vm_seek(proc, at); e && e->addr < at; e = e->next) { // address order
+    if (at >= e->addr + e->size)
       continue;
     GuestVMExtent *tail = (GuestVMExtent *)calloc(1, sizeof(*tail));
     if (!tail)
@@ -1669,7 +1723,7 @@ static bool vm_split_any_extent_at(GuestContext *proc, uint64_t at) {
 // the extents at start and end.
 static void vm_hold_range(GuestContext *proc, uint64_t start, uint64_t end) {
   GuestVMExtent *first = NULL;
-  for (GuestVMExtent *e = proc->vm_extents; e;) {
+  for (GuestVMExtent *e = vm_seek(proc, start); e && e->addr < end;) { // address order
     GuestVMExtent *next = e->next;
     if (e->addr >= start && e->addr + e->size <= end) {
       e->is_free = false;
@@ -1684,6 +1738,7 @@ static void vm_hold_range(GuestContext *proc, uint64_t start, uint64_t end) {
         first->next = e->next;
         if (e->next)
           e->next->prev = first;
+        vm_forget(e, first);
         free(e);
       } else {
         first = e;
@@ -1706,26 +1761,27 @@ static int vm_release(GuestContext *ctx, uint64_t addr, size_t size, bool hold) 
   const bool split = hold ? vm_split_any_extent_at(proc, start) && vm_split_any_extent_at(proc, end)
                           : recomp_vm_split_extent_at(proc, start) && recomp_vm_split_extent_at(proc, end);
   if (!split) {
-    pthread_mutex_unlock(&proc->vm_mutex);
+    vm_unlock(proc);
     return -1;
   }
+  // extents are in address order: the walks end at `end`
   size_t n = 0;
-  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next)
+  for (GuestVMExtent *e = vm_seek(proc, start); e && e->addr < end; e = e->next)
     if (!e->is_free && e->addr >= start && e->addr + e->size <= end)
       n++;
   if (n == 0) {
-    pthread_mutex_unlock(&proc->vm_mutex);
+    vm_unlock(proc);
     return 0;
   }
   struct Range {
     uint64_t addr, size;
   } *ranges = (struct Range *)malloc(n * sizeof(*ranges));
   if (!ranges) {
-    pthread_mutex_unlock(&proc->vm_mutex);
+    vm_unlock(proc);
     return -1;
   }
   size_t k = 0;
-  for (GuestVMExtent *e = proc->vm_extents; e && k < n; e = e->next)
+  for (GuestVMExtent *e = vm_seek(proc, start); e && k < n && e->addr < end; e = e->next)
     if (!e->is_free && e->addr >= start && e->addr + e->size <= end) {
       ranges[k].addr = e->addr;
       ranges[k].size = e->size;
@@ -1735,7 +1791,7 @@ static int vm_release(GuestContext *ctx, uint64_t addr, size_t size, bool hold) 
     vm_hold_range(proc, start, end);
     recomp_vm_note_change();
   }
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
 
   for (size_t i = 0; i < k; i++) {
     ps4_direct_mem_on_unmap(proc, ranges[i].addr, ranges[i].size);
@@ -1760,7 +1816,7 @@ static int vm_release(GuestContext *ctx, uint64_t addr, size_t size, bool hold) 
       }
   vm_coalesce_free(proc, start, end);
   recomp_vm_note_change();
-  pthread_mutex_unlock(&proc->vm_mutex);
+  vm_unlock(proc);
   free(ranges);
   return 0;
 }
