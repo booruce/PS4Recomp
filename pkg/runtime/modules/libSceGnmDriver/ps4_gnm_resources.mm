@@ -4755,18 +4755,7 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
         stats.invalidations++;
     };
     if (!include_rts) {
-        if (sampled_ranges_dirty_) {
-            sampled_ranges_.clear();
-            for (auto& kv : entries_)
-                if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
-            std::sort(sampled_ranges_.begin(), sampled_ranges_.end(), [](const auto& a, const auto& b) {
-                return a.first->address < b.first->address;
-            });
-            uint64_t max_end = 0;
-            for (auto& [e, prefix_end] : sampled_ranges_)
-                prefix_end = max_end = std::max(max_end, e->address + e->size);
-            sampled_ranges_dirty_ = false;
-        }
+        RebuildSampledRangesLocked();
         auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
                                    [](const auto& range, uint64_t v) { return range.first->address < v; });
         while (it != sampled_ranges_.begin() && (--it)->second > addr) {
@@ -4796,49 +4785,50 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
     }
 }
 
+// The sampled entries sorted by address, each with the largest end up to it (InvalidateRange,
+// InvalidateWrites), rebuilt after an entry was added or removed.
+void TextureCache::RebuildSampledRangesLocked() {
+    if (!sampled_ranges_dirty_) return;
+    sampled_ranges_.clear();
+    for (auto& kv : entries_)
+        if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
+    std::sort(sampled_ranges_.begin(), sampled_ranges_.end(),
+              [](const auto& a, const auto& b) { return a.first->address < b.first->address; });
+    uint64_t max_end = 0;
+    for (auto& [e, prefix_end] : sampled_ranges_) prefix_end = max_end = std::max(max_end, e->address + e->size);
+    sampled_ranges_dirty_ = false;
+}
+
+// Each write range looks up the sampled entries it overlaps in the index: a command buffer writes
+// a few ranges, while the cache holds thousands of entries (walking them all for every completed
+// command buffer, under the lock, kept the encoder waiting).
 void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
     if (w.empty()) return;
-    std::sort(w.begin(), w.end(), [](const WriteRange& a, const WriteRange& b) {
-        return a.addr != b.addr ? a.addr < b.addr : a.size < b.size;
-    });
-    // identical ranges: the latest write decides (same as testing each of them)
-    size_t n = 0;
-    for (size_t i = 0; i < w.size(); ++i) {
-        if (n && w[n - 1].addr == w[i].addr && w[n - 1].size == w[i].size)
-            w[n - 1].epoch = std::max(w[n - 1].epoch, w[i].epoch);
-        else
-            w[n++] = w[i];
-    }
-    w.resize(n);
-    std::vector<uint64_t> max_end(n); // max end of w[0..i]
-    for (size_t i = 0; i < n; ++i) max_end[i] = std::max(i ? max_end[i - 1] : 0, w[i].addr + w[i].size);
     TimedLock lk(mutex_);
-    for (auto& kv : entries_) {
-        Entry* e = kv.second;
-        if (e->kind != Entry::Sampled) continue;
-        const uint64_t a = e->address, b = e->address + e->size;
-        // ranges starting before the end of the texture, walked back while they can reach it
-        size_t j = std::lower_bound(w.begin(), w.end(), b, [](const WriteRange& r, uint64_t v) { return r.addr < v; }) -
-                   w.begin();
-        while (j > 0 && max_end[j - 1] > a) {
-            const WriteRange& r = w[--j];
-            if (r.addr + r.size > a && e->gpu_upload_epoch <= r.epoch) {
-                e->dirty = true;
-                e->cpu_digest_valid = false;
-                stats.invalidations++;
-                break;
-            }
+    RebuildSampledRangesLocked();
+    for (const WriteRange& r : w) {
+        const uint64_t end = r.addr + r.size;
+        auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
+                                   [](const auto& range, uint64_t v) { return range.first->address < v; });
+        while (it != sampled_ranges_.begin() && (--it)->second > r.addr) {
+            Entry* e = it->first;
+            if (e->address + e->size <= r.addr || e->gpu_upload_epoch > r.epoch) continue;
+            if (!e->dirty) stats.invalidations++;
+            e->dirty = true;
+            e->cpu_digest_valid = false;
         }
     }
 }
 
 id<MTLTexture> TextureCache::FindColorTarget(uint64_t address) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Color,
                                        [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
@@ -4941,6 +4931,7 @@ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MT
 }
 
 std::pair<uint64_t, uint64_t> TextureCache::ColorTargetVersion(uint64_t address, id<MTLTexture> tex) const {
+    if (!HintNear(address, 1)) return {};
     TimedLock lk(mutex_);
     const auto range = entries_.equal_range(address);
     for (auto it = range.first; it != range.second; ++it) {
@@ -4966,12 +4957,14 @@ id<MTLTexture> TextureCache::FindDepthSibling(const DepthTarget& db, id<MTLTextu
 }
 
 id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Depth,
                                        [&](const Entry* c) { return c->tex.sampleCount == std::max(1u, samples); });
@@ -4979,7 +4972,7 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
 }
 
 bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
-    if (img.pixel.compressed) return false;
+    if (img.pixel.compressed || !HintNear(img.address, 1)) return false;
     TimedLock lk(mutex_);
     const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
     const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {

@@ -1163,6 +1163,7 @@ private:
     // Sampled entries sorted by address, with the running maximum end of each prefix.
     std::vector<std::pair<Entry*, uint64_t>> sampled_ranges_;
     bool sampled_ranges_dirty_ = false;
+    void RebuildSampledRangesLocked();
     // Address ranges of GPU-owned entries sorted by start, with the running maximum of their
     // ends, for OverlapsGpuTexture. gpu_version_ changes whenever a GPU-owned entry is added,
     // removed or resized (TrackLocked); the index is rebuilt when it was built for another
@@ -1174,9 +1175,10 @@ private:
     std::atomic<size_t> guest_newer_n_{0};    // entries with a guest-newer mark
     std::atomic<uint64_t> guest_newer_marked_{0}, guest_newer_refreshed_{0}, guest_newer_partial_{0},
         guest_newer_failed_{0}, guest_newer_superseded_{0};
-    // GPU-owned entries by 64 MiB guest granule (a bit per granule below 256 GiB; set when an entry is
-    // added, recomputed with the range index): NoteBufferWrite's check without the lock
-    static constexpr uint32_t kHintShift = 26, kHintWords = 64;
+    // GPU-owned entries by 2 MiB guest granule (a bit per granule below 256 GiB; set when an entry is
+    // added, recomputed with the range index): the checks of NoteBufferWrite and of the render and
+    // depth target lookups without the lock (most sampled images have no target at their address)
+    static constexpr uint32_t kHintShift = 21, kHintWords = 2048;
     mutable std::atomic<uint64_t> gpu_hint_[kHintWords] = {};
     void HintAddLocked(uint64_t addr, uint64_t size) const;
     bool HintNear(uint64_t addr, uint64_t size) const;

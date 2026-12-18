@@ -23,11 +23,14 @@ constexpr uint32_t kShaderLoopBudget = 1u << 16;
 // draw or dispatch so that all its invocations together get about kLoopBudgetPerWork iterations: a
 // full-screen pass whose loop count is garbage then ends in milliseconds (1080p x 65536 iterations
 // hung the GPU for 9 s), while a small pass keeps the long loops it legitimately runs (a 128x128
-// lookup table integrated over 4096 samples, a few threads counting visible samples).
+// lookup table integrated over 4096 samples, a few threads counting visible samples). No
+// invocation gets more than kShaderLoopBudget: a loop runs its iterations one after another, so
+// 2^22 of them in each of a few threads read garbage counts at once kept the GPU busy until macOS
+// declared it hung and refused all further work.
 constexpr uint32_t kLoopBudgetSlot = 26;
 constexpr uint64_t kLoopBudgetPerWork = 1ull << 31;
 constexpr uint32_t kLoopBudgetMin = 1024;
-constexpr uint32_t kLoopBudgetMax = 1u << 22;
+constexpr uint32_t kLoopBudgetMax = kShaderLoopBudget;
 
 inline uint32_t LoopBudgetFor(uint64_t invocations) {
     if (!invocations) return kShaderLoopBudget;

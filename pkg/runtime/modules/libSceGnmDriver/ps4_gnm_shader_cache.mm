@@ -149,8 +149,12 @@ struct Cache {
     dispatch_queue_t writer = nullptr;
     // statistics (since the last PrintStats)
     std::atomic<uint64_t> lookups{0}, hits{0}, stores{0}, loaded{0}, rejected{0}, not_ready{0}, compared{0};
-    std::atomic<uint64_t> load_us{0}, lookup_us{0};
-    std::atomic<uint64_t> total_hits{0};
+    std::atomic<uint64_t> load_us{0}, lookup_us{0}, read_us{0}, spec_us{0};
+    std::atomic<uint64_t> total_hits{0}, fast_hits{0};
+    // recorded final MSL per entry file (KnownMsl), of this signature; file and writer queue
+    std::unordered_map<std::string, KnownMsl> known;
+    std::string known_path;
+    dispatch_queue_t known_writer = nullptr;
 };
 
 Cache C;
@@ -313,7 +317,90 @@ void PruneOtherConfigs(const std::string& gcn_root, const std::string& keep) {
 
 } // namespace
 
-void Start(const gcn_profile& profile, const gcn_msl_options& msl) {
+void LoadKnownMsl(uint64_t signature) {
+    char name[48];
+    snprintf(name, sizeof(name), "/msl-%016llx.keys", (unsigned long long)signature);
+    C.known_path = C.dir + name;
+    C.known_writer = dispatch_queue_create("ps4.gnm.gcn_cache.known", DISPATCH_QUEUE_SERIAL);
+    // files of other signatures are stale
+    if (DIR* d = opendir(C.dir.c_str())) {
+        while (struct dirent* de = readdir(d)) {
+            const size_t len = strlen(de->d_name);
+            if (len > 5 && !strncmp(de->d_name, "msl-", 4) && !strcmp(de->d_name + len - 5, ".keys") &&
+                C.dir + "/" + de->d_name != C.known_path)
+                unlink((C.dir + "/" + de->d_name).c_str());
+        }
+        closedir(d);
+    }
+    FILE* f = fopen(C.known_path.c_str(), "r");
+    if (!f) return;
+    char file[128];
+    unsigned long long mh, h1, h2;
+    unsigned len;
+    while (fscanf(f, "%127s %llx %llx %llx %u", file, &mh, &h1, &h2, &len) == 5)
+        C.known[file] = KnownMsl{mh, h1, h2, len};
+    fclose(f);
+}
+
+void NoteMsl(const std::string& name, const KnownMsl& k) {
+    if (!C.enabled || name.empty() || !C.known_writer) return;
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
+        if (!C.known.emplace(name, k).second) return;
+    }
+    char line[200];
+    snprintf(line, sizeof(line), "%s %llx %llx %llx %u\n", name.c_str(), (unsigned long long)k.mh,
+             (unsigned long long)k.h1, (unsigned long long)k.h2, k.len);
+    std::string* l = new std::string(line);
+    std::string path = C.known_path;
+    dispatch_async(C.known_writer, ^{
+        if (FILE* f = fopen(path.c_str(), "a")) {
+            fputs(l->c_str(), f);
+            fclose(f);
+        }
+        delete l;
+    });
+}
+
+size_t ForEachEntry(const std::function<void(gcn_shader* sh, const Key& key, const std::string& name)>& fn) {
+    if (!C.enabled) return 0;
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
+        names.assign(C.names.begin(), C.names.end());
+    }
+    size_t n = 0;
+    for (const std::string& name : names) {
+        std::vector<uint8_t> data;
+        Key k;
+        const uint8_t* blob = nullptr;
+        size_t blob_size = 0;
+        uint64_t content = 0;
+        gcn_shader* sh = nullptr;
+        if (!ReadFile(C.dir + "/" + name, data) || !ParseFile(data, &k, &blob, &blob_size, &content) ||
+            gcn_shader_deserialize(blob, blob_size, 0, &sh, nullptr, 0) != GCN_OK)
+            continue;
+        fn(sh, k, name);
+        gcn_shader_destroy(sh);
+        n++;
+    }
+    return n;
+}
+
+gcn_shader* LoadFull(const std::string& name, uint64_t code_addr) {
+    std::vector<uint8_t> data;
+    Key k;
+    const uint8_t* blob = nullptr;
+    size_t blob_size = 0;
+    uint64_t content = 0;
+    gcn_shader* sh = nullptr;
+    if (!ReadFile(C.dir + "/" + name, data) || !ParseFile(data, &k, &blob, &blob_size, &content) ||
+        gcn_shader_deserialize(blob, blob_size, code_addr, &sh, nullptr, 0) != GCN_OK)
+        return nullptr;
+    return sh;
+}
+
+void Start(const gcn_profile& profile, const gcn_msl_options& msl, uint64_t msl_signature) {
     if (C.enabled || getenv("PS4_GNM_NO_SHADER_CACHE") || getenv("PS4_GNM_NO_GCN_CACHE")) return;
     // Same per-title cache root as the MSL cache (ps4_gnm_draw.mm StartShaderWarmup).
     const std::string title_dir = TitleDir();
@@ -356,6 +443,7 @@ void Start(const gcn_profile& profile, const gcn_msl_options& msl) {
     closedir(d);
     C.verify = getenv("PS4_GNM_GCN_CACHE_VERIFY") != nullptr;
     C.writer = dispatch_queue_create("ps4.gnm.gcn_cache.writer", DISPATCH_QUEUE_SERIAL);
+    LoadKnownMsl(msl_signature);
     C.enabled = true;
     fprintf(stderr, "[gnm-cache] GCN translation cache %s: %zu entries (%zu programs)\n", C.dir.c_str(), nfiles,
             order.size());
@@ -485,6 +573,11 @@ bool MakeKey(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint6
 }
 
 gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx) {
+    return Lookup(key, code_addr, ud, read, ctx, nullptr, false);
+}
+
+gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx,
+                   Hit* hit_out, bool fast_ok) {
     if (!C.enabled) return nullptr;
     const double t0 = CFAbsoluteTimeGetCurrent();
     C.lookups++;
@@ -513,6 +606,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     }
     // The draw's specialization, built once outside the lock (it walks guest pointer chains).
     // Templates are immutable once inserted and never removed.
+    const double ts0 = CFAbsoluteTimeGetCurrent();
     gcn_draw_spec* ds = gcn_draw_spec_create(base, ud, &key.rt, read, ctx);
     uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS] = {};
     uint64_t dh = 0;
@@ -525,6 +619,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     // layout read guest memory), no I/O, no compile.
     const gcn_shader* found = nullptr;
     std::string found_name;
+    const KnownMsl* known = nullptr;
     {
         std::lock_guard<std::mutex> lk(C.mu);
         Bucket& b = C.buckets[key.bucket];
@@ -536,6 +631,10 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
             if (!gcn_shader_matches_draw_spec(e.tmpl, ds, ud, &key.rt, read, ctx)) return false;
             found = e.tmpl;
             found_name = e.name;
+            if (fast_ok) {
+                auto kit = C.known.find(e.name);
+                known = kit == C.known.end() ? nullptr : &kit->second;
+            }
             return true;
         };
         MaskIndex* mi = nullptr;
@@ -591,8 +690,28 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
                         b.entries.size(), mi ? "indexed" : "not indexed");
         }
     }
+    C.spec_us += (uint64_t)((CFAbsoluteTimeGetCurrent() - ts0) * 1e6);
     gcn_shader* hit = nullptr;
+    if (found && hit_out) hit_out->name = found_name;
+    if (found && known) {
+        // an earlier session recorded the final MSL of this entry: the template is enough
+        // (C.known only grows, so the entry stays valid)
+        hit = gcn_shader_clone(found, code_addr);
+        if (hit) {
+            hit_out->fast = true;
+            hit_out->msl = *known;
+            C.fast_hits++;
+            MarkUsed(C.dir + "/" + found_name);
+            gcn_draw_spec_destroy(ds);
+            return done(hit);
+        }
+    }
     if (found) {
+        const double tr0 = CFAbsoluteTimeGetCurrent();
+        struct ReadTimer {
+            double t;
+            ~ReadTimer() { C.read_us += (uint64_t)((CFAbsoluteTimeGetCurrent() - t) * 1e6); }
+        } read_timer{tr0};
         const std::string path = C.dir + "/" + found_name;
         std::vector<uint8_t> data;
         Key k;
@@ -712,14 +831,19 @@ void PrintStats() {
     const uint64_t lookups = C.lookups.exchange(0), hits = C.hits.exchange(0), stores = C.stores.exchange(0);
     const uint64_t loaded = C.loaded.exchange(0), rejected = C.rejected.exchange(0);
     const uint64_t load_us = C.load_us.exchange(0), lookup_us = C.lookup_us.exchange(0);
+    const uint64_t read_us = C.read_us.exchange(0), spec_us = C.spec_us.exchange(0);
     const uint64_t not_ready = C.not_ready.exchange(0), compared = C.compared.exchange(0);
     if (!lookups && !stores && !loaded) return;
     fprintf(stderr,
-            "[gnm-cache] lookups %llu, hits %llu (%llu this session), new entries %llu, loaded %llu (%.1f ms), "
-            "rejected %llu, lookup time %.1f ms, %llu permutations compared, %llu before their entries were loaded\n",
+            "[gnm-cache] lookups %llu, hits %llu (%llu this session, %llu without reading the entry), new entries %llu, "
+            "loaded %llu (%.1f ms), "
+            "rejected %llu, lookup time %.1f ms (matching %.1f, reading hits %.1f), %llu permutations compared, %llu before "
+            "their entries were loaded\n",
             (unsigned long long)lookups, (unsigned long long)hits, (unsigned long long)C.total_hits.load(),
+            (unsigned long long)C.fast_hits.load(),
             (unsigned long long)stores, (unsigned long long)loaded, load_us / 1000.0, (unsigned long long)rejected,
-            lookup_us / 1000.0, (unsigned long long)compared, (unsigned long long)not_ready);
+            lookup_us / 1000.0, spec_us / 1000.0, read_us / 1000.0, (unsigned long long)compared,
+            (unsigned long long)not_ready);
 }
 
 } // namespace ps4gnm_shader_cache

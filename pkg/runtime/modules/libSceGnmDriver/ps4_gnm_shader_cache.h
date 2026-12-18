@@ -16,6 +16,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <functional>
 #include <string>
 
 #include "gcn_recompiler.h"
@@ -40,7 +41,9 @@ std::string TitleDir();
 
 // Opens (and creates) the cache of this title and configuration and starts reading its entries
 // on a background thread.
-void Start(const gcn_profile& profile, const gcn_msl_options& msl);
+// msl_signature: identifies how the renderer turns a shader's MSL into the MSL it compiles (see
+// KnownMsl); recorded results of another signature are not used.
+void Start(const gcn_profile& profile, const gcn_msl_options& msl, uint64_t msl_signature);
 bool Enabled();
 bool VerifyMode();
 
@@ -56,6 +59,31 @@ bool MakeKey(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint6
 // number of permutations of the program.
 gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16],
                    gcn_read_guest_fn read, void* ctx);
+
+// What the renderer made of an entry's MSL in an earlier session: the hash of its final MSL and
+// that MSL's library store key (h1, h2, len), recorded per entry file under the MSL signature.
+struct KnownMsl {
+    uint64_t mh = 0, h1 = 0, h2 = 0;
+    uint32_t len = 0;
+};
+// The entry a hit came from; fast: the shader is a copy of the entry's in-memory template (no
+// file read), which has no SPIR-V and no MSL (LoadFull gives the whole shader), and msl is its
+// recorded final MSL.
+struct Hit {
+    std::string name;
+    bool fast = false;
+    KnownMsl msl;
+};
+// Lookup with the hit's entry; fast_ok: a hit whose entry has a recorded KnownMsl may be fast.
+gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx,
+                   Hit* hit, bool fast_ok);
+// Records the final MSL of an entry (the hit's name) for later sessions (asynchronously).
+void NoteMsl(const std::string& name, const KnownMsl& k);
+// Calls fn with the whole shader of every entry on disk (any thread; reads each file). Returns
+// the number of entries read.
+size_t ForEachEntry(const std::function<void(gcn_shader* sh, const Key& key, const std::string& name)>& fn);
+// The whole shader of an entry, read from its file (nullptr if it cannot be read).
+gcn_shader* LoadFull(const std::string& name, uint64_t code_addr);
 
 // Stores a freshly translated shader (any thread). The file is written asynchronously.
 void Store(const Key& key, const gcn_shader* sh);

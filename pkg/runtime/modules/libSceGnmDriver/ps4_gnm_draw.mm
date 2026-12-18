@@ -538,6 +538,7 @@ struct Shader {
     ps4gnm_lib_store::Key lib_key; // the MSL's key in the library store (lib_key.h1 == msl_hash)
     uint32_t lib_stage = 0;        // ps4gnm_lib_store::Stage of the function, 0: not stored
     bool from_store = false;       // fn was loaded from the library store
+    std::string cache_name;        // its GCN translation cache entry (LoadFull), if it came from one
     // Translated on the worker thread from the draw's guest memory read later than the draw, so
     // its specialization may describe another draw: never the base of the permutation lookup.
     bool from_worker = false;
@@ -1180,6 +1181,7 @@ bool BackendHas(uint32_t caps, const char* what = nullptr) {
 struct HitchStats {
     double shader_ms = 0, gcn_ms = 0, mtl_ms = 0, pso_ms = 0, upload_ms = 0, wait_ms = 0;
     double lookup_ms = 0, fn_ms = 0; // translation cache lookup; MTLFunction creation
+    double msl_ms = 0;               // final MSL text of translated shaders (FinalMsl)
     // blocked on background kernel compiles: the CP at the end of a submission, the encoder at a
     // dispatch (both may wait for the same compile at the same time)
     double kernel_wait_ms = 0, kernel_enc_wait_ms = 0;
@@ -2293,6 +2295,19 @@ void NoteBufferStore(uint64_t addr, uint64_t size) {
     if (size) S.buffer_stores.emplace_back(addr, size);
 }
 
+// Recent buffer writers (shader, guest range, submission, present), for naming the writer of
+// indirect arguments the cap found garbage in (ReportCappedIndirect). Encoder thread only.
+struct RecentWriter {
+    uint64_t shader = 0, lo = 0, hi = 0, submit = 0, present = 0;
+    bool compute = false;
+};
+RecentWriter g_writers[512];
+uint64_t g_writers_n = 0;
+void NoteRecentWriter(uint64_t shader, bool compute, uint64_t addr, uint64_t size) {
+    RecentWriter& w = g_writers[g_writers_n++ % 512];
+    w = {shader, addr, addr + size, S.submit_idx, S.present_idx, compute};
+}
+
 void FlushBufferStores() {
     if (S.tex) {
         const size_t marked = S.async.in_scope ? S.tex->GuestNewerCount() : 0;
@@ -2730,7 +2745,13 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
     }
     RunFences();
     NoteSeqCompleted();
-    if (c.failed) {
+    static std::atomic<uint64_t> failures{0};
+    const uint64_t failure = c.failed ? failures.fetch_add(1, std::memory_order_relaxed) : 0;
+    if (c.failed && failure == 64)
+        fprintf(stderr, "[gnm-draw] 64 command buffers failed on the GPU: further failures are counted, not logged\n");
+    if (c.failed && failure % 10000 == 9999)
+        fprintf(stderr, "[gnm-draw] %llu command buffers failed on the GPU\n", (unsigned long long)failure + 1);
+    if (c.failed && failure < 64) {
         // how long the seq ran on the GPU tells a hang (about the system's time limit) from a fault
         // (cut short); the error's userInfo carries what Metal says beyond its generic description
         fprintf(stderr, "[gnm-draw] command buffer gnm-%llu failed after %.1f ms on the GPU: %s\n",
@@ -2743,9 +2764,9 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
         // 512 with the debug options) is the only account of what it held
         const bool all = EncoderStatusEnabled() || g_backend_metal4.load(std::memory_order_relaxed);
         if (d->log) d->log->Print("work", all ? WorkLog::kAll : 12);
-        // its guest memory dispatches may not have signaled: they count as skipped
-        if (d->tickets) GmCommandBufferFailed(*d->tickets);
     }
+    // its guest memory dispatches may not have signaled: they count as skipped
+    if (c.failed && d->tickets) GmCommandBufferFailed(*d->tickets);
     GmNotify();
     std::lock_guard<std::mutex> lk(d->arena->free_mu);
     for (auto& b : d->chunks)
@@ -3282,6 +3303,45 @@ uint32_t StoreStage(uint32_t hw) {
                              : 0;
 }
 
+std::string FinalMsl(const gcn_shader* sh, uint32_t hw);
+
+// A translation cache without MSL sources (copied from another Mac, which does not need to carry
+// the MSL nor the compiled libraries): the final MSL of every translation is written to the MSL
+// cache, so that the warm-up compiles all of them now instead of the game meeting each in play,
+// and the hits of those entries are fast from the start (ps4gnm_shader_cache::NoteMsl).
+void SeedMslFromTranslations() {
+    if (!ps4gnm_shader_cache::Enabled()) return;
+    size_t have = 0;
+    if (DIR* d = opendir(S.msl_cache_dir.c_str())) {
+        while (dirent* de = readdir(d)) have += strstr(de->d_name, ".metal") != nullptr;
+        closedir(d);
+    }
+    if (have >= 16) return;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    size_t written = 0;
+    const size_t n = ps4gnm_shader_cache::ForEachEntry([&](gcn_shader* sh, const ps4gnm_shader_cache::Key& k,
+                                                           const std::string& name) {
+        const bool standalone = (k.hw == GCN_HW_VS && k.sw == GCN_SW_VERTEX) || k.hw == GCN_HW_PS || k.hw == GCN_HW_CS;
+        if (!standalone) return;
+        const std::string msl = FinalMsl(sh, k.hw);
+        if (msl.empty()) return;
+        const uint64_t mh = Fnv(msl.data(), msl.size());
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/%016llx.metal", S.msl_cache_dir.c_str(), (unsigned long long)mh);
+        if (access(path, F_OK) != 0) // written now: the warm-up lists the directory next
+            if (FILE* f = fopen(path, "wb")) {
+                written += fwrite(msl.data(), 1, msl.size(), f) == msl.size();
+                fclose(f);
+            }
+        if (k.hw != GCN_HW_VS) {
+            const ps4gnm_lib_store::Key lk = ps4gnm_lib_store::MakeKey(msl.data(), msl.size());
+            ps4gnm_shader_cache::NoteMsl(name, {mh, lk.h1, lk.h2, lk.len});
+        }
+    });
+    fprintf(stderr, "[gnm-draw] MSL cache seeded from %zu translations: %zu sources written in %.2f s\n", n, written,
+            CFAbsoluteTimeGetCurrent() - t0);
+}
+
 // Warm-up: background threads make the shaders of earlier sessions ready before the game asks
 // for them. Libraries in the store are loaded first (about a millisecond each), then cached MSL
 // without a store entry is compiled (hundreds of ms each when the system Metal cache misses).
@@ -3320,6 +3380,7 @@ void StartShaderWarmup() {
     auto by_birth = [](const Item& a, const Item& b) {
         return a.born.tv_sec != b.born.tv_sec ? a.born.tv_sec < b.born.tv_sec : a.born.tv_nsec < b.born.tv_nsec;
     };
+    SeedMslFromTranslations();
     std::vector<Item> stored, sources;
     std::unordered_set<uint64_t> stored_h1;
     struct stat st;
@@ -3427,7 +3488,7 @@ static id<MTLFunction> NewSpecializedFunction(id<MTLLibrary> lib, NSString* name
 
 // Applies finished background compilations (called on the submitting thread).
 Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64_t key, uint64_t fail_key,
-                     bool allow_async, double t0);
+                     bool allow_async, double t0, const ps4gnm_shader_cache::Hit* hit = nullptr);
 
 void DrainAsyncCompiles() {
     // shader side (CP thread); finished pipelines are taken by DrainAsyncPsos (encoder)
@@ -3547,6 +3608,23 @@ std::string FinalMsl(const gcn_shader* sh, uint32_t hw) {
     return FinalMslStr(gcn_shader_msl(sh), hw == GCN_HW_VS);
 }
 
+// What FinalMslStr makes of a sample with each construct it rewrites, for both of its modes: a
+// change of its rules or of its settings changes the signature, and the final MSL recorded for
+// shader cache entries under another signature is not used (ps4gnm_shader_cache::KnownMsl).
+uint64_t FinalMslSignature() {
+    static const char* const kSample =
+        "#include <metal_stdlib>\nusing namespace metal;\n\n"
+        "[[clang::optnone]] fragment float4 main0(float4 p [[position]], device uint* b [[buffer(1)]])\n{\n"
+        "    uint i = 0u;\n    for (;;)\n    {\n        i++;\n        if (b[i] == 0u)\n        {\n"
+        "            break;\n        }\n    }\n    do\n    {\n"
+        "        threadgroup_barrier(mem_flags::mem_device);\n        i--;\n    } while (i > 0u);\n"
+        "    while (b[i] != 7u)\n    {\n        switch (b[i])\n        {\n            case 1u:\n"
+        "            {\n                break;\n            }\n        }\n        i++;\n    }\n"
+        "    return float4(float(i));\n}\n";
+    const std::string a = FinalMslStr(kSample, false), b = FinalMslStr(kSample, true);
+    return Fnv(b.data(), b.size(), Fnv(a.data(), a.size()));
+}
+
 // The function a pipeline is built with (encoder thread): the shader's own, or the one compiled
 // from MSL after its stored function failed in a pipeline.
 id<MTLFunction> PipelineFn(const Shader* s) {
@@ -3564,7 +3642,12 @@ bool UsesStoredFn(const Shader* s) {
 
 // Compiles a shader's MSL for its pipelines (encoder thread); false if it does not compile.
 bool CompileFallbackFn(const Shader* s) {
-    const std::string msl = FinalMsl(s->sh, s->hw);
+    std::string msl = FinalMsl(s->sh, s->hw);
+    if (msl.empty() && !s->cache_name.empty()) // a shader served from its cache entry's template
+        if (gcn_shader* full = ps4gnm_shader_cache::LoadFull(s->cache_name, s->code_addr)) {
+            msl = FinalMsl(full, s->hw);
+            gcn_shader_destroy(full);
+        }
     NSError* e = nil;
     const double t0 = CFAbsoluteTimeGetCurrent();
     id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(msl.c_str()) options:CompileOptions() error:&e];
@@ -3596,7 +3679,7 @@ bool ReplaceStoredFns(const Shader* vs, const Shader* ps) {
 // Second half of shader creation: reflection, MSL post-processing and the Metal library
 // (from the cache, the warm-up set, a background compile, or synchronously).
 Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64_t key, uint64_t fail_key,
-                     bool allow_async, double t0) {
+                     bool allow_async, double t0, const ps4gnm_shader_cache::Hit* hit) {
     auto& vec = S.shaders[key];
     Shader* s = new Shader();
     s->sh = sh;
@@ -3662,12 +3745,31 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     // Linking with other stages and RectList shaders need a vertex shader's SPIR-V; those of
     // pixel and compute shaders are not needed again.
     if (hw != GCN_HW_VS) gcn_shader_release_code(sh, 0);
-    const std::string msl_str = FinalMsl(sh, hw);
+    if (hit) s->cache_name = hit->name;
+    // A cache hit served from the entry's template (hit->fast) has no MSL: its final MSL's hash and
+    // library key were recorded in an earlier session, and the MSL is read only if it must be
+    // compiled (below).
+    const bool fast = hit && hit->fast;
+    std::string msl_str;
+    uint64_t mh = 0;
+    const auto make_msl = [&] {
+        const double msl_t0 = CFAbsoluteTimeGetCurrent();
+        msl_str = FinalMsl(sh, hw);
+        g_hitch.msl_ms += (CFAbsoluteTimeGetCurrent() - msl_t0) * 1000.0;
+        DumpMsl(s, msl_str.c_str());
+        mh = Fnv(msl_str.data(), msl_str.size());
+        s->msl_hash = mh;
+        s->lib_key = ps4gnm_lib_store::MakeKey(msl_str.data(), msl_str.size());
+    };
+    if (fast) {
+        mh = s->msl_hash = hit->msl.mh;
+        s->lib_key = ps4gnm_lib_store::Key{hit->msl.h1, hit->msl.h2, hit->msl.len};
+    } else {
+        make_msl();
+        if (hit && !hit->name.empty() && hw != GCN_HW_VS)
+            ps4gnm_shader_cache::NoteMsl(hit->name, {mh, s->lib_key.h1, s->lib_key.h2, s->lib_key.len});
+    }
     const char* msl = msl_str.c_str();
-    DumpMsl(s, msl);
-    const uint64_t mh = Fnv(msl, msl_str.size());
-    s->msl_hash = mh;
-    s->lib_key = ps4gnm_lib_store::MakeKey(msl, msl_str.size());
     s->lib_stage = StoreStage(hw);
     s->fail_key = fail_key;
     // The function, in this order: built earlier in the session, made ready by the warm-up, loaded
@@ -3713,6 +3815,21 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
             snprintf(path, sizeof(path), "%s/%016llx.metal", S.msl_cache_dir.c_str(), (unsigned long long)mh);
             ps4gnm_shader_cache::MarkUsed(path);
         }
+    }
+    if (fast && !lib && !stored_fn) {
+        // the function must be compiled after all: the whole shader gives the MSL
+        gcn_shader* full = ps4gnm_shader_cache::LoadFull(hit->name, code_addr);
+        if (!full) {
+            RLog("msl-fail", "shader 0x%llx: cache entry %s unreadable", (unsigned long long)code_addr, hit->name.c_str());
+            gcn_shader_destroy(sh);
+            delete s;
+            return nullptr;
+        }
+        gcn_shader_destroy(sh);
+        sh = s->sh = full;
+        if (hw != GCN_HW_VS) gcn_shader_release_code(sh, 0);
+        make_msl();
+        msl = msl_str.c_str();
     }
     bool msl_known = false;
     if (!lib && !stored_fn) msl_known = !StoreMslInDiskCache(mh, msl);
@@ -3958,7 +4075,9 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
     const bool cacheable = emit_msl && sc::Enabled() && sc::MakeKey(hw, sw, rt, code_addr, ReadGuest, S.ctx, &ckey);
     if (cacheable) {
         const double t0 = CFAbsoluteTimeGetCurrent();
-        gcn_shader* sh = sc::Lookup(ckey, code_addr, ud, ReadGuest, S.ctx);
+        sc::Hit hit;
+        // vertex shaders keep their SPIR-V (linking, RectList): only others are served from a template
+        gcn_shader* sh = sc::Lookup(ckey, code_addr, ud, ReadGuest, S.ctx, &hit, hw != GCN_HW_VS && !sc::VerifyMode());
         g_hitch.lookup_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
         if (sh) {
             if (sc::VerifyMode()) {
@@ -3987,7 +4106,7 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
                     fprintf(stderr, "[gnm-draw] gcn cache verify: shader 0x%llx (hw %u): %s\n",
                             (unsigned long long)code_addr, hw, why.c_str());
             }
-            return FinishShader(sh, hw, code_addr, key, fail_key, allow_async, t0);
+            return FinishShader(sh, hw, code_addr, key, fail_key, allow_async, t0, &hit);
         }
     }
 
@@ -6149,6 +6268,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             }
             if (bb.is_written) {
                 NoteGpuWrite(base, bd.size_bytes);
+                NoteRecentWriter(s->code_addr, b.stage == Stage::Compute, base, bd.size_bytes);
                 if (!unbounded) NoteBufferStore(bd.base_address, bd.size_bytes);
                 // a fill of CMASK/HTILE is a fast clear; a read-modify-write is not
                 if (b.stage == Stage::Compute && !bb.is_read && IsBufferFill(s, flat)) {
@@ -10958,6 +11078,9 @@ bool Init(GuestContext* ctx) {
         if (const char* e = getenv("PS4_GNM_IMAGE_TABLE_CAP"); e && atoi(e) > 0)
             S.profile.open_table_entries = (uint32_t)std::min(atoi(e), 64);
 
+        if (getenv("PS4_GNM_NO_BOUNDS_EMIT")) S.profile.needs_buffer_bounds_checks = false; // debug A/B
+        gcn_msl_options_default(&S.msl);
+        ps4gnm_shader_cache::Start(S.profile, S.msl, FinalMslSignature()); // before the warm-up: it may seed MSL from it
         StartShaderWarmup();
         if (!S.msl_cache_dir.empty()) {
             // PS4_GNM_PSO_ARCHIVE_MB: archive size budget; not a positive number -> 384
@@ -10968,9 +11091,6 @@ bool Init(GuestContext* ctx) {
             const uint64_t budget = (uint64_t)mb_v << 20;
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
         }
-        if (getenv("PS4_GNM_NO_BOUNDS_EMIT")) S.profile.needs_buffer_bounds_checks = false; // debug A/B
-        gcn_msl_options_default(&S.msl);
-        ps4gnm_shader_cache::Start(S.profile, S.msl);
         gcn_set_log_level(4);
         if (const char* cf = getenv("PS4_GNM_CAPTURE_FRAME"); cf && *cf) cap::Setup(strtoull(cf, nullptr, 0), proc->mem_size);
         if (const char* t = getenv("PS4_GNM_TRACE")) {
@@ -15402,20 +15522,30 @@ bool IndirectCapReady() {
     static const char* kCapMsl = R"(#include <metal_stdlib>
 using namespace metal;
 kernel void ps4_indirect_cap(const device uint* in [[buffer(28)]], device uint* out [[buffer(29)]],
-                             device atomic_uint* capped [[buffer(30)]], constant uint& cap [[buffer(27)]]) {
+                             device atomic_uint* capped [[buffer(30)]], constant uint2& p [[buffer(27)]]) {
+    const uint cap = p.x;
     const uint x = in[0], y = in[1], z = in[2];
     const bool over = x > cap || y > cap || z > cap || ulong(x) * ulong(y) * ulong(z) > ulong(cap) * 256ul;
     out[0] = over ? 0u : x;
     out[1] = over ? 0u : y;
     out[2] = over ? 0u : z;
-    if (over) atomic_fetch_add_explicit(capped, 1u, memory_order_relaxed);
+    if (over) {
+        const uint i = atomic_fetch_add_explicit(capped, 1u, memory_order_relaxed);
+        if (i < 32u) {
+            device uint* rec = (device uint*)capped + 4u + i * 4u;
+            rec[0] = p.y;
+            rec[1] = x;
+            rec[2] = y;
+            rec[3] = z;
+        }
+    }
 }
 )";
     NSError* err = nil;
     id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(kCapMsl) options:nil error:&err];
     id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ps4_indirect_cap"] : nil;
     g_cap_pso = fn ? [S.dev newComputePipelineStateWithFunction:fn error:&err] : nil;
-    g_cap_count = [S.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    g_cap_count = [S.dev newBufferWithLength:16 + 32 * 16 options:MTLResourceStorageModeShared];
     if (g_cap_count) S.be->MakeResident(g_cap_count, GnmResidencyClass::Builtin);
     if (!g_cap_pso || !g_cap_count) {
         g_cap_pso = nil;
@@ -15431,11 +15561,53 @@ kernel void ps4_indirect_cap(const device uint* in [[buffer(28)]], device uint* 
 // Copies the 12 bytes of arguments at (ab, off) into scratch memory, capped, on the open compute
 // encoder; *out/*out_off name the copy. The pipeline is set back to pso; the shader's own
 // bindings (below slot 27) are untouched.
+// What each capped dispatch was: the cap kernel logs the tag of the ones it finds garbage in.
+struct CapTag {
+    uint64_t cs = 0, guest = 0, submit = 0, present = 0, writers_n = 0;
+    const char* queue = "";
+    bool gate = false;
+};
+CapTag g_cap_tags[1024];
+uint32_t g_cap_tag_n = 0;
+
 uint32_t IndirectCapCount() { return g_cap_count ? *(volatile uint32_t*)g_cap_count.contents : 0; }
 
+// The garbage the cap kernel logged since the last call: the dispatch, its arguments then and in
+// guest memory now, and the buffer writers over them encoded before it (encoder thread).
+void ReportCappedIndirect(uint32_t from, uint32_t to) {
+    const volatile uint32_t* log = g_cap_count ? (const volatile uint32_t*)g_cap_count.contents : nullptr;
+    if (!log) return;
+    for (uint32_t i = from; i < to && i < 32; ++i) {
+        const uint32_t tag = log[4 + i * 4];
+        const CapTag& t = g_cap_tags[tag % 1024];
+        uint32_t now[3] = {};
+        if (t.guest && S.ctx && t.guest + 12 <= S.ctx->mem_size) memcpy(now, S.ctx->mem_base + t.guest, 12);
+        fprintf(stderr, "[gnm-indirect] garbage: %s CS 0x%llx (submit %llu, present %llu, %s): GPU read %ux%ux%u; "
+                        "args 0x%llx hold %ux%ux%u now\n",
+                t.queue, (unsigned long long)t.cs, (unsigned long long)t.submit, (unsigned long long)t.present,
+                t.gate ? "guest memory gate" : "indirect", log[5 + i * 4], log[6 + i * 4], log[7 + i * 4],
+                (unsigned long long)t.guest, now[0], now[1], now[2]);
+        int shown = 0;
+        for (uint64_t k = g_writers_n; k-- > 0 && k + 512 > g_writers_n && shown < 6;) {
+            const RecentWriter& w = g_writers[k % 512];
+            if (!t.guest || w.lo >= t.guest + 12 || w.hi <= t.guest) continue;
+            shown++;
+            fprintf(stderr, "[gnm-indirect]   writer %s 0x%llx over 0x%llx-0x%llx: submit %llu present %llu, %s the dispatch\n",
+                    w.compute ? "CS" : "PS/VS", (unsigned long long)w.shader, (unsigned long long)w.lo,
+                    (unsigned long long)w.hi, (unsigned long long)w.submit, (unsigned long long)w.present,
+                    k < t.writers_n ? "encoded before" : "encoded after");
+        }
+        if (!shown && t.guest) fprintf(stderr, "[gnm-indirect]   no bound buffer writer over the args in the last 512 writes\n");
+    }
+}
+
 bool CapIndirectArgs(const GnmComputeSink& enc, id<MTLBuffer> ab, uint64_t off, id<MTLComputePipelineState> pso,
-                     __strong id<MTLBuffer>* out, uint64_t* out_off) {
+                     __strong id<MTLBuffer>* out, uint64_t* out_off, const DispatchRec* r, bool gate) {
     if (!g_indirect_cap || !IndirectCapReady()) return false;
+    const uint32_t tag = g_cap_tag_n++;
+    CapTag& t = g_cap_tags[tag % 1024];
+    t = {r ? r->addr : 0, r ? r->indirect_addr : 0, S.submit_idx, S.present_idx, g_writers_n, r ? r->queue : "", gate};
+    const uint32_t params[2] = {g_indirect_cap, tag};
     id<MTLBuffer> cb = nil;
     size_t coff = 0;
     void* ptr = nullptr;
@@ -15445,7 +15617,7 @@ bool CapIndirectArgs(const GnmComputeSink& enc, id<MTLBuffer> ab, uint64_t off, 
     enc.Buffer(28, ab, off);
     enc.Buffer(29, cb, coff);
     enc.Buffer(30, g_cap_count, 0);
-    enc.Bytes(27, &g_indirect_cap, sizeof(g_indirect_cap));
+    enc.Bytes(27, params, sizeof(params));
     enc.Dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     enc.Barrier();
     enc.Pipeline(pso);
@@ -15509,7 +15681,7 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
     if (args) {
         id<MTLBuffer> capped = nil;
         uint64_t capped_off = 0;
-        if (CapIndirectArgs(enc, args, args_off, pso, &capped, &capped_off)) enc.DispatchIndirect(capped, capped_off, tg);
+        if (CapIndirectArgs(enc, args, args_off, pso, &capped, &capped_off, &r, true)) enc.DispatchIndirect(capped, capped_off, tg);
         else enc.DispatchIndirect(args, args_off, tg);
     } else if (r.indirect_addr) {
         id<MTLBuffer> ab;
@@ -15523,7 +15695,7 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
         if (!forced) NoteIndirect(r.addr, r.indirect_addr, ab, off);
         id<MTLBuffer> capped = nil;
         uint64_t capped_off = 0;
-        if (CapIndirectArgs(enc, ab, off, pso, &capped, &capped_off)) {
+        if (CapIndirectArgs(enc, ab, off, pso, &capped, &capped_off, &r, false)) {
             ab = capped;
             off = capped_off;
         }
@@ -16489,7 +16661,22 @@ id<MTLTexture> AsyncSnapRead(const ImageDesc& img) {
             } else {
                 ++k;
             }
-        if (g_entries.size() >= 16) return nil;
+        if (g_entries.size() >= 64) {
+            // full: the surface the compute ring read longest ago gives way, unless every one was
+            // read this frame
+            size_t old = 0;
+            for (size_t k = 1; k < g_entries.size(); ++k)
+                if (g_entries[k].last_read < g_entries[old].last_read) old = k;
+            static int full_logged = 0;
+            if (g_entries[old].last_read >= S.present_idx) {
+                if (full_logged++ < 20)
+                    fprintf(stderr, "[gnm-asnap] %zu surfaces read this frame: 0x%llx is not protected (fix 42)\n",
+                            g_entries.size(), (unsigned long long)img.address);
+                return nil;
+            }
+            if (g_entries[old].copy) OwnTextureDropped(g_entries[old].copy);
+            g_entries.erase(g_entries.begin() + old);
+        }
         g_entries.push_back(Entry{img.address, img.width, img.height, img});
         static int n = 0;
         if (n++ < 200)
@@ -16619,6 +16806,47 @@ static void MaterializeDrawnCmask(const Shader* cs, const std::vector<uint32_t>&
     }
 }
 
+// A storage image the CP decoded as multisampled (which no GCN image store writes, and which Metal
+// cannot write) is taken for T# data the CP copied before its writer landed: what the dispatch's
+// SRT read then and now, and the GPU writes known over it (diagnostic, encoder thread).
+void DiagImplausibleImages(const DispatchRec& r) {
+    const Shader* cs = r.cs;
+    if (!cs) return;
+    uint32_t bad = UINT32_MAX;
+    for (uint32_t i = 0; i < cs->imgs.size() && i < r.img.img.size(); ++i)
+        if (cs->imgs[i].is_storage && r.img.ok[i] && r.img.img[i].num_samples > 1) bad = i;
+    if (bad == UINT32_MAX) return;
+    static int logged = 0;
+    if (logged++ >= 12) return;
+    std::vector<uint32_t> flat_now;
+    std::vector<std::array<uint64_t, 2>> reads_now;
+    BuildFlat(cs, r.ud, &flat_now, &reads_now);
+    uint32_t then_t[8] = {}, now_t[8] = {};
+    gcn_shader_fetch_image_sharp(cs->sh, bad, r.flat.data(), then_t);
+    gcn_shader_fetch_image_sharp(cs->sh, bad, flat_now.data(), now_t);
+    const uint64_t done = CompletedSeq();
+    fprintf(stderr, "[gnm-stale] %s CS 0x%llx image %u decoded multisampled storage (submit %llu, present %llu, CP snapshot "
+                    "seq %llu, completed %llu, committed %llu)\n",
+            r.queue, (unsigned long long)r.addr, bad, (unsigned long long)S.submit_idx, (unsigned long long)S.present_idx,
+            (unsigned long long)r.table_snap, (unsigned long long)done, (unsigned long long)S.committed_seq);
+    fprintf(stderr, "[gnm-stale]   T# then %08x %08x %08x %08x %08x %08x %08x %08x\n", then_t[0], then_t[1], then_t[2],
+            then_t[3], then_t[4], then_t[5], then_t[6], then_t[7]);
+    fprintf(stderr, "[gnm-stale]   T# now  %08x %08x %08x %08x %08x %08x %08x %08x (%s)\n", now_t[0], now_t[1], now_t[2],
+            now_t[3], now_t[4], now_t[5], now_t[6], now_t[7], memcmp(then_t, now_t, sizeof(then_t)) ? "changed" : "same");
+    for (const auto& rd : r.reads) {
+        GnmPendingWrites::Range hit{};
+        const bool pend = S.pending_writes.Overlaps(rd[0], rd[1], &hit);
+        int writers = 0;
+        for (uint64_t k = g_writers_n; k-- > 0 && k + 512 > g_writers_n;) {
+            const RecentWriter& w = g_writers[k % 512];
+            if (w.lo < rd[0] + rd[1] && rd[0] < w.hi) writers++;
+        }
+        fprintf(stderr, "[gnm-stale]   SRT read 0x%llx+0x%llx: %s, %d bound-buffer writer(s) in the last 512 writes\n",
+                (unsigned long long)rd[0], (unsigned long long)rd[1],
+                pend ? "overlaps a pending GPU write" : "no pending GPU write known", writers);
+    }
+}
+
 void DispatchEncode(DispatchRec*& rp) {
     const AliasJob alias_job;
     DispatchRec& r = *rp;
@@ -16651,6 +16879,7 @@ void DispatchEncode(DispatchRec*& rp) {
         NoteSkip(SkipReason::CsTableHazard);
         return;
     }
+    DiagImplausibleImages(r);
     // asynchronous compute: a compute-ring job, and what Main and Upload held before its preparation
     const bool async_route = g_async_compute && r.queue_kind == kQueueCompute;
     const MainMark mark = async_route ? MainMark::Now() : MainMark{};
@@ -17364,6 +17593,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
             const uint32_t capped = IndirectCapCount();
             if (capped != s_capped) {
                 fprintf(stderr, "[gnm-draw] indirect dispatches with garbage sizes skipped: %u so far\n", capped);
+                ReportCappedIndirect(s_capped, capped);
                 s_capped = capped;
             }
             DiagLinearValues();
@@ -17409,10 +17639,10 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 double host_ms[PS4_HITCH_KINDS];
                 for (int k = 0; k < PS4_HITCH_KINDS; ++k) host_ms[k] = ps4_hitch_take_ns(k) / 1e6;
                 if (dt > (long_ms > 0 && long_ms < 50.0 ? long_ms : 50.0))
-                    fprintf(stderr, "[gnm-draw] hitch: frame %.1f ms; shaders %u (%.1f ms: gcn %.1f, metal %.1f, lookup %.1f, fn %.1f), pipelines %u (%.1f ms), "
+                    fprintf(stderr, "[gnm-draw] hitch: frame %.1f ms; shaders %u (%.1f ms: gcn %.1f, metal %.1f, lookup %.1f, msl %.1f, fn %.1f), pipelines %u (%.1f ms), "
                                     "texture uploads %u (%.1f ms), gpu uploads %u, gpu waits %.1f ms, draws waiting for shaders %u, "
                                     "kernel waits %u (%.1f ms CP, %.1f ms encoder, longest %.1f ms 0x%llx); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms\n",
-                            dt, g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.fn_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
+                            dt, g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.msl_ms, g_hitch.fn_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
                             g_hitch.upload_ms, g_hitch.gpu_uploads, g_hitch.wait_ms, g_hitch.pending_draws, g_hitch.kernel_waits,
                             g_hitch.kernel_wait_ms, g_hitch.kernel_enc_wait_ms, g_hitch.kernel_enc_max_ms,
                             (unsigned long long)g_hitch.kernel_enc_max_addr, host_ms[PS4_HITCH_IO], host_ms[PS4_HITCH_VM],
