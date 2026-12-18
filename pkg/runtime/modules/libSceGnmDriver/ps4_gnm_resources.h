@@ -906,6 +906,8 @@ public:
     void FinishGuestNewer(uint64_t address, id<MTLTexture> tex, bool copied, bool write_site);
     // Marked surfaces right now (cheap: checked before any lookup).
     size_t GuestNewerCount() const { return guest_newer_n_.load(std::memory_order_relaxed); }
+    // Changes whenever a GPU-owned entry (render, depth or storage target) is added or removed.
+    uint64_t TargetSetVersion() const { return target_set_version_.load(std::memory_order_acquire); }
     // Totals since start: surfaces marked, refreshes handed out, surfaces partly covered (logged).
     struct GuestNewerStats {
         uint64_t marked = 0, refreshed = 0, partial = 0, failed = 0;
@@ -1183,6 +1185,7 @@ private:
     void HintAddLocked(uint64_t addr, uint64_t size) const;
     bool HintNear(uint64_t addr, uint64_t size) const;
     uint64_t gpu_version_ = 0;
+    std::atomic<uint64_t> target_set_version_{0}; // TargetSetVersion: gpu_version_ for readers without the lock
     mutable uint64_t gpu_index_version_ = ~0ull;
     std::atomic<uint64_t> sampled_count_{0}, sampled_bytes_{0}, gpu_count_{0}, gpu_bytes_{0};
     std::atomic<uint64_t> cpu_submit_epoch_{1}, cpu_uploads_skipped_{0};

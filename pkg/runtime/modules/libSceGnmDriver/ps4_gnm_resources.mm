@@ -3392,6 +3392,7 @@ void TextureCache::TrackLocked(const Entry* e, int sign) {
     if (sampled) sampled_ranges_dirty_ = true;
     else {
         ++gpu_version_;
+        target_set_version_.store(gpu_version_, std::memory_order_release);
         if (sign > 0) HintAddLocked(e->address, e->size);
     }
     std::atomic<uint64_t>& count = sampled ? sampled_count_ : gpu_count_;

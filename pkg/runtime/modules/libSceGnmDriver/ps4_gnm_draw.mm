@@ -747,6 +747,7 @@ struct State {
 
     // recording
     PassKey pass;
+    uint64_t pass_serial = 0; // changes with every assignment of pass (ImageHitsAttachment's memo)
     id<MTLTexture> pass_hold[9]; // keeps the textures of `pass` alive
     std::shared_ptr<WorkLog> cmd_log;
     std::vector<ps4_metal_screen_present_op> present_ops; // present signals in the open command buffer
@@ -2465,6 +2466,7 @@ void EndEncoders() {
     S.copy_writes.clear();
     if (open == GnmEncoder::Render) ResolveEqaaPass();
     S.pass = PassKey{};
+    ++S.pass_serial;
     for (auto& t : S.pass_hold) t = nil;
 }
 
@@ -7934,28 +7936,72 @@ static bool SameTextureOrView(id<MTLTexture> a, id<MTLTexture> b) {
 
 // Whether an image at [address, address + size) aliases one of the pass's attachments, by guest
 // address range or by the render target texture found at its address.
+// What made the last draw end its render pass (BeginPass tallies it per cause; diagnostic).
+struct HazardCause {
+    uint64_t shader = 0, img_addr = 0, img_size = 0, att_addr = 0, att_size = 0;
+    uint32_t stage = 0, image = 0, width = 0, height = 0, dfmt = 0, levels = 0, base_level = 0, why = 0;
+    bool is_depth_binding = false;
+};
+HazardCause g_hazard_cause;
+enum : uint32_t { kHzDepthRange = 1, kHzStencilRange, kHzDepthTexture, kHzColorRange = 8, kHzColorTexture = 16 };
+
 static bool ImageHitsAttachment(const PassKey& pass, uint64_t address, uint64_t size) {
     const uint64_t end = address + size;
     const auto overlaps = [&](uint64_t a, uint64_t n) { return a && address < a + std::max<uint64_t>(n, 1) && end > a; };
-    if (pass.depth && (overlaps(pass.depth_addr, pass.depth_size) || overlaps(pass.stencil_addr, pass.stencil_size)))
+    const auto hit = [&](uint32_t why, uint64_t a, uint64_t n) {
+        g_hazard_cause.why = why;
+        g_hazard_cause.att_addr = a;
+        g_hazard_cause.att_size = n;
         return true;
+    };
+    if (pass.depth && overlaps(pass.depth_addr, pass.depth_size)) return hit(kHzDepthRange, pass.depth_addr, pass.depth_size);
+    if (pass.depth && overlaps(pass.stencil_addr, pass.stencil_size))
+        return hit(kHzStencilRange, pass.stencil_addr, pass.stencil_size);
     bool any_color = false;
     for (int c = 0; c < 8; ++c) {
         if (!pass.color[c]) continue;
         any_color = true;
-        if (overlaps(pass.color_addr[c], pass.color_size[c])) return true;
+        if (overlaps(pass.color_addr[c], pass.color_size[c])) return hit(kHzColorRange + c, pass.color_addr[c], pass.color_size[c]);
     }
     if (!S.tex) return false;
+    // Whether the target last written at `address` is one of the open pass's attachments: inside a
+    // pass only its attachments are written (at their own addresses), so the answer for an
+    // address holds until the pass ends or a target is added or removed (TargetSetVersion).
+    // Remembered for the open pass only (lookahead asks about candidate passes too).
+    struct Memo {
+        uint64_t serial = ~0ull, targets = ~0ull;
+        std::unordered_map<uint64_t, uint32_t> why; // 0: no hit
+    };
+    static Memo memo;
+    const bool open_pass = &pass == &S.pass;
+    if (open_pass) {
+        const uint64_t targets = S.tex->TargetSetVersion();
+        if (memo.serial != S.pass_serial || memo.targets != targets) {
+            memo.why.clear();
+            memo.serial = S.pass_serial;
+            memo.targets = targets;
+        }
+        if (auto it = memo.why.find(address); it != memo.why.end()) {
+            const uint32_t w = it->second;
+            if (!w) return false;
+            if (w == kHzDepthTexture) return hit(w, pass.depth_addr, pass.depth_size);
+            return hit(w, pass.color_addr[w - kHzColorTexture], pass.color_size[w - kHzColorTexture]);
+        }
+    }
+    uint32_t found = 0;
     if (pass.depth) {
         if (id<MTLTexture> dt = S.tex->FindDepthTarget(address))
-            if (SameTextureOrView(dt, pass.depth)) return true;
+            if (SameTextureOrView(dt, pass.depth)) found = kHzDepthTexture;
     }
-    if (any_color) {
+    if (!found && any_color) {
         if (id<MTLTexture> ct = S.tex->FindColorTarget(address))
-            for (int c = 0; c < 8; ++c)
-                if (pass.color[c] && SameTextureOrView(ct, pass.color[c])) return true;
+            for (int c = 0; c < 8 && !found; ++c)
+                if (pass.color[c] && SameTextureOrView(ct, pass.color[c])) found = kHzColorTexture + c;
     }
-    return false;
+    if (open_pass) memo.why[address] = found;
+    if (!found) return false;
+    if (found == kHzDepthTexture) return hit(found, pass.depth_addr, pass.depth_size);
+    return hit(found, pass.color_addr[found - kHzColorTexture], pass.color_size[found - kHzColorTexture]);
 }
 
 bool StageHasAttachmentHazard(const PassKey& pass, const Shader* s, const std::vector<uint32_t>& flat) {
@@ -7983,6 +8029,17 @@ bool StageHasAttachmentHazard(const PassKey& pass, const Shader* s, const std::v
                     continue;
             }
         }
+        HazardCause& hc = g_hazard_cause;
+        hc.shader = s->code_addr;
+        hc.image = i;
+        hc.img_addr = img.address;
+        hc.img_size = approx;
+        hc.width = img.width;
+        hc.height = img.height;
+        hc.dfmt = img.raw_dfmt;
+        hc.levels = img.num_levels;
+        hc.base_level = img.base_level;
+        hc.is_depth_binding = s->imgs[i].is_depth;
         return true;
     }
     return false;
@@ -7993,7 +8050,9 @@ bool HasPassAttachmentHazard(const PassKey& pass, const Shader* vs, const std::v
     if (!pass.depth && !pass.color[0] && !pass.color[1] && !pass.color[2] && !pass.color[3] &&
         !pass.color[4] && !pass.color[5] && !pass.color[6] && !pass.color[7])
         return false;
+    g_hazard_cause.stage = 0;
     if (StageHasAttachmentHazard(pass, vs, vs_flat)) return true;
+    g_hazard_cause.stage = 1;
     if (StageHasAttachmentHazard(pass, ps, ps_flat)) return true;
     return false;
 }
@@ -8211,6 +8270,51 @@ struct PassSplitStats {
 };
 static PassSplitStats g_pass_splits;
 
+// Hazard splits by cause since the last report (diagnostic): shader, image, attachment and how
+// they met.
+struct HazardTally {
+    HazardCause c;
+    uint64_t n = 0;
+};
+std::map<std::tuple<uint64_t, uint32_t, uint64_t, uint32_t>, HazardTally> g_hazard_tally;
+void NoteHazardSplit() {
+    const HazardCause& c = g_hazard_cause;
+    HazardTally& t = g_hazard_tally[{c.shader, c.image, c.img_addr, c.why}];
+    t.c = c;
+    t.n++;
+}
+
+// The most frequent causes since the last call, one per line.
+std::string TakeHazardReport() {
+    std::vector<const HazardTally*> v;
+    for (const auto& [k, t] : g_hazard_tally) v.push_back(&t);
+    std::sort(v.begin(), v.end(), [](const HazardTally* a, const HazardTally* b) { return a->n > b->n; });
+    std::string out;
+    char line[400];
+    for (size_t i = 0; i < v.size() && i < 10; ++i) {
+        const HazardCause& c = v[i]->c;
+        const char* how = c.why == kHzDepthRange     ? "depth range"
+                          : c.why == kHzStencilRange ? "stencil range"
+                          : c.why == kHzDepthTexture ? "depth texture"
+                          : c.why >= kHzColorTexture ? "color texture"
+                                                     : "color range";
+        const int slot = c.why >= kHzColorTexture ? (int)(c.why - kHzColorTexture)
+                         : c.why >= kHzColorRange ? (int)(c.why - kHzColorRange)
+                                                  : -1;
+        snprintf(line, sizeof(line),
+                 "[gnm-draw]   hazard split x%llu: %s 0x%llx image %u (%s%ux%u dfmt %u, %u levels from %u, 0x%llx+0x%llx) hits %s%s%d "
+                 "0x%llx+0x%llx%s\n",
+                 (unsigned long long)v[i]->n, c.stage ? "PS" : "VS", (unsigned long long)c.shader, c.image,
+                 c.is_depth_binding ? "depth binding, " : "", c.width, c.height, c.dfmt, c.levels, c.base_level,
+                 (unsigned long long)c.img_addr, (unsigned long long)c.img_size, how, slot >= 0 ? " " : "", slot,
+                 (unsigned long long)c.att_addr, (unsigned long long)c.att_size,
+                 c.img_addr == c.att_addr ? " (same address)" : "");
+        out += line;
+    }
+    g_hazard_tally.clear();
+    return out;
+}
+
 // game_draw: the pass is begun for a game draw (it may count for an occlusion query), not for a
 // clear alone.
 bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* hold, bool game_draw,
@@ -8235,6 +8339,7 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
             g_pass_splits.clr_any++;
         } else if (key.has_hazard) {
             g_pass_splits.hazard++;
+            NoteHazardSplit();
         } else if (key.depth != S.pass.depth || key.depth_slice != S.pass.depth_slice) {
             g_pass_splits.depth_diff++;
         } else if (key.sample_locs != S.pass.sample_locs || (!key.depth && !S.pass.depth && (key.width != S.pass.width || key.height != S.pass.height))) {
@@ -8254,6 +8359,7 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
         S.be->EndEncoder();
         ResolveEqaaPass();
         S.pass = PassKey{};
+        ++S.pass_serial;
         for (auto& t : S.pass_hold) t = nil;
         FlushDeferredHleCopies();
         if (S.be->OpenEncoder() != GnmEncoder::None) S.be->EndEncoder();
@@ -8361,6 +8467,7 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
     S.passes_total++;
     if (key.depth && !clr.depth) S.n_depth_loads++;
     S.pass = key;
+    ++S.pass_serial;
     for (int i = 0; i < 9; ++i) S.pass_hold[i] = hold ? hold[i] : nil;
     return true;
 }
@@ -8385,6 +8492,7 @@ void ComputeEncoder() {
         S.be->EndEncoder();
         ResolveEqaaPass(); // EQAA stand-ins write sample 0 back before compute reads the targets
         S.pass = PassKey{};
+        ++S.pass_serial;
         for (auto& t : S.pass_hold) t = nil;
     } else if (S.be->OpenEncoder() != GnmEncoder::None && S.be->OpenEncoder() != GnmEncoder::Compute) {
         S.be->EndEncoder();
@@ -9837,6 +9945,7 @@ bool EncodeRectListIndirect(const DrawArgs& a, const Shader::RectList& rect, uin
     g_cstate.Reset(S.be->EncoderSerial()); // state set behind the dispatches' back
     S.be->EndEncoder();
     S.pass = PassKey{};
+    ++S.pass_serial;
     for (auto& t : S.pass_hold) t = nil;
     out->vertices = S.rect_capture;
     out->vertices_off = 0;
@@ -9973,6 +10082,7 @@ void EncodeTriPreps(const TriPrep* t, uint32_t n) {
     g_cstate.Reset(S.be->EncoderSerial()); // state set behind the dispatches' back
     S.be->EndEncoder();
     S.pass = PassKey{};
+    ++S.pass_serial;
     for (auto& h : S.pass_hold) h = nil;
 }
 
@@ -10119,6 +10229,7 @@ bool EncodeQuadListIndirect(const DrawArgs& a, uint32_t vertex_offset, uint32_t 
     g_cstate.Reset(S.be->EncoderSerial()); // state set behind the dispatches' back
     S.be->EndEncoder();
     S.pass = PassKey{};
+    ++S.pass_serial;
     for (auto& t : S.pass_hold) t = nil;
     if (a.indexed) {
         *ib = pool;
@@ -17353,6 +17464,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
                 g_pass_splits.clr_any / 300.0, g_pass_splits.depth_diff / 300.0,
                 g_pass_splits.color_subset / 300.0, g_pass_splits.color_diff / 300.0,
                 g_pass_splits.dim_diff / 300.0, g_pass_splits.hazard / 300.0);
+        fputs(TakeHazardReport().c_str(), stderr);
         fprintf(stderr, "[gnm-draw] lookahead per frame: calls=%.1f no_next=%.1f added=%.1f stop(nondraw=%.1f clr=%.1f pend=%.1f diff=%.1f sc=%.1f haz=%.1f)\n",
                 g_pass_splits.la_calls / 300.0, g_pass_splits.la_no_next / 300.0, g_pass_splits.la_added / 300.0,
                 g_pass_splits.la_stop_nondraw / 300.0, g_pass_splits.la_stop_clr / 300.0,
