@@ -7,6 +7,20 @@
 #include <mach/thread_policy.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+uint32_t ps4_vblank_hz(void) {
+    static _Atomic uint32_t hz;
+    uint32_t v = atomic_load_explicit(&hz, memory_order_relaxed);
+    if (v) return v;
+    const char *e = getenv("PS4_VBLANK_HZ");
+    const long n = e ? strtol(e, NULL, 10) : 0;
+    v = n >= 1 && n <= 1000 ? (uint32_t)n : 60;
+    if (v != 60) fprintf(stderr, "[videoout] guest vblank at %u Hz (PS4_VBLANK_HZ)\n", v);
+    atomic_store_explicit(&hz, v, memory_order_relaxed);
+    return v;
+}
 
 // libsystem caches the timebase: no system call
 static mach_timebase_info_data_t timebase(void) {
@@ -42,10 +56,12 @@ bool ps4_vblank_thread_realtime(void) {
     const uint64_t period_ns = 1000000000ull / PS4_VBLANK_HZ;
     // the work between two ticks (a vblank post, a frame's present encoding) is far below this:
     // up to 4 ms of CPU within the first 8 ms after the wake-up, preemptible
+    // (at a faster PS4_VBLANK_HZ, within the period: a constraint longer than it is refused)
+    const uint64_t constraint_ns = period_ns < 8000000ull ? period_ns : 8000000ull;
     thread_time_constraint_policy_data_t p = {
         .period = (uint32_t)(period_ns * tb.denom / tb.numer),
-        .computation = (uint32_t)(4000000ull * tb.denom / tb.numer),
-        .constraint = (uint32_t)(8000000ull * tb.denom / tb.numer),
+        .computation = (uint32_t)(constraint_ns / 2 * tb.denom / tb.numer),
+        .constraint = (uint32_t)(constraint_ns * tb.denom / tb.numer),
         .preemptible = 1,
     };
     return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,

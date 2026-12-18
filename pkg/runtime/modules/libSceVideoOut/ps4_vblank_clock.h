@@ -15,7 +15,10 @@
 extern "C" {
 #endif
 
-#define PS4_VBLANK_HZ 60
+// 60, or PS4_VBLANK_HZ=<hz> (1..1000): a faster guest display for measuring a game's frame rate
+// without its vblank-paced cap.
+uint32_t ps4_vblank_hz(void);
+#define PS4_VBLANK_HZ ps4_vblank_hz()
 
 // Time of vblank k after `epoch_ns`: the first whole nanosecond at or after epoch + k / 60 s.
 static inline uint64_t ps4_vblank_tick_ns(uint64_t epoch_ns, uint64_t k) {

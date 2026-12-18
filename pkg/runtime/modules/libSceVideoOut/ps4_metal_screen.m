@@ -149,6 +149,16 @@ int ps4_metal_screen_init(int width, int height, const char *title) {
     });
     return ret;
 }
+// The game's name as its app bundle gives it (the executable is called eboot), or nil.
+static NSString *ps4_bundle_display_name(void) {
+    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    for (NSString *key in @[ @"CFBundleDisplayName", @"CFBundleName" ]) {
+        id v = info[key];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) return v;
+    }
+    return nil;
+}
+
 
 static int metal_screen_init_main(int width, int height, const char *title) {
     if (g_inited) return 0;
@@ -184,7 +194,8 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         [NSApp setMainMenu:menubar];
 
         NSMenu *appMenu = [[NSMenu alloc] init];
-        NSString *appName = [[NSProcessInfo processInfo] processName];
+        NSString *appName = ps4_bundle_display_name();
+        if (!appName) appName = [[NSProcessInfo processInfo] processName];
         if (!appName || [appName length] == 0) {
             appName = @"PS4Recomp";
         }
@@ -259,7 +270,8 @@ static int metal_screen_init_main(int width, int height, const char *title) {
                                                styleMask:styleMask
                                                  backing:NSBackingStoreBuffered
                                                    defer:NO];
-        NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"PS4Recomp - Display";
+        NSString *titleStr = ps4_bundle_display_name();
+        if (!titleStr) titleStr = title ? [NSString stringWithUTF8String:title] : @"PS4Recomp - Display";
         g_window_title = [titleStr copy];
         [g_window setTitle:titleStr];
         g_window.restorable = NO; // no remembered place from an earlier run
