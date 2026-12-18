@@ -25,6 +25,7 @@ typedef struct {
   int32_t handle;
   int32_t userId;
   int32_t port_type;
+  int32_t index;
   PadMotionState motion;
   unsigned motion_calls_seen; // bit per PadMotionSetting: the game has called it on this handle
 } PadHandleSlot;
@@ -150,6 +151,14 @@ static PadMotionSample virtual_sample(uint64_t t_us) {
   }
   s.accel = pad_quat_rotate_inv(s.pose, (PadVec){0, up, 0});
   return s;
+}
+
+static PadHandleSlot *find_port_slot(int32_t userID, int32_t type, int32_t index) {
+  for (int i = 0; i < MAX_PAD_HANDLES; i++) {
+    PadHandleSlot *s = &g_pad_slots[i];
+    if (s->in_use && s->userId == userID && s->port_type == type && s->index == index) return s;
+  }
+  return NULL;
 }
 
 static PadHandleSlot *find_slot(int32_t handle) {
@@ -462,13 +471,18 @@ int32_t scePadInit(void) {
 }
 
 int32_t scePadOpen(int32_t userID, int32_t type, int32_t index, void *param) {
-  (void)index;
   (void)param;
 
   pthread_mutex_lock(&g_pad_mutex);
   if (!g_pad_inited) {
     g_pad_inited = 1;
     memset(g_pad_slots, 0, sizeof(g_pad_slots));
+  }
+
+  if (find_port_slot(userID, type, index)) {
+    pthread_mutex_unlock(&g_pad_mutex);
+    fprintf(stderr, "[pad] scePadOpen(user %d, type %d, index %d) -> already opened\n", userID, type, index);
+    return ORBIS_PAD_ERROR_ALREADY_OPENED;
   }
 
   PadHandleSlot *slot = NULL;
@@ -487,6 +501,7 @@ int32_t scePadOpen(int32_t userID, int32_t type, int32_t index, void *param) {
   slot->handle = g_next_pad_handle++;
   slot->userId = userID;
   slot->port_type = type;
+  slot->index = index;
   slot->in_use = 1;
   // A new handle starts with the motion sensor on, and tilt correction and deadband off. The
   // orientation starts at the identity (as after scePadResetOrientation).
@@ -499,6 +514,7 @@ int32_t scePadOpen(int32_t userID, int32_t type, int32_t index, void *param) {
   int32_t assignedHandle = slot->handle;
 
   pthread_mutex_unlock(&g_pad_mutex);
+  fprintf(stderr, "[pad] scePadOpen(user %d, type %d, index %d) -> handle %d\n", userID, type, index, assignedHandle);
   return assignedHandle;
 }
 
@@ -1119,15 +1135,10 @@ void shim_scePadRead(GuestContext *ctx) {
 
 int32_t scePadGetHandle(int32_t userID, int32_t type, int32_t index) {
   pthread_mutex_lock(&g_pad_mutex);
-  for (int i = 0; i < MAX_PAD_HANDLES; i++) {
-    if (g_pad_slots[i].in_use && g_pad_slots[i].userId == userID) {
-      int32_t h = g_pad_slots[i].handle;
-      pthread_mutex_unlock(&g_pad_mutex);
-      return h;
-    }
-  }
+  const PadHandleSlot *slot = find_port_slot(userID, type, index);
+  const int32_t h = slot ? slot->handle : ORBIS_PAD_ERROR_NO_HANDLE;
   pthread_mutex_unlock(&g_pad_mutex);
-  return scePadOpen(userID, type, index, NULL);
+  return h;
 }
 
 void shim_scePadGetHandle(GuestContext *ctx) {
@@ -1224,6 +1235,13 @@ int32_t scePadSetVibration(int32_t handle, const OrbisPadVibrationParam *pParam)
     ret = ORBIS_PAD_ERROR_INVALID_ARG;
   } else if (slot->port_type != ORBIS_PAD_PORT_TYPE_SPECIAL) { // a special port has no motors
     rumble_set(pParam->largeMotor, pParam->smallMotor);
+  }
+  static int logged;
+  if (logged < 24 && (ret || !pParam || pParam->largeMotor || pParam->smallMotor || logged < 4)) {
+    logged++;
+    fprintf(stderr, "[pad] scePadSetVibration(handle %d, large %d, small %d, port type %d) -> 0x%x\n", handle,
+            pParam ? pParam->largeMotor : -1, pParam ? pParam->smallMotor : -1, slot ? slot->port_type : -1,
+            (unsigned)ret);
   }
   pthread_mutex_unlock(&g_pad_mutex);
   return ret;
