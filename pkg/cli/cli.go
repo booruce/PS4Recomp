@@ -775,7 +775,7 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 	}
 	if runtime.GOOS == "darwin" {
 		ldflags = append(ldflags, "-target", "arm64-apple-darwin", "-Wl,-dead_strip")
-		if !debug {
+		if !debug && !keepSymbols() {
 			ldflags = append(ldflags, "-Wl,-x")
 		}
 		ldflags = append(ldflags,
@@ -1109,7 +1109,7 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	}
 	if runtime.GOOS == "darwin" {
 		linkArgs = append(linkArgs, "-target", "arm64-apple-darwin", "-Wl,-dead_strip")
-		if !debug {
+		if !debug && !keepSymbols() {
 			linkArgs = append(linkArgs, "-Wl,-x")
 		}
 		linkArgs = append(linkArgs,
@@ -1142,6 +1142,10 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	}
 	return nil
 }
+
+// keepSymbols: PS4RECOMP_KEEP_SYMBOLS=1 keeps the local symbols in the link of an optimized
+// build (no -Wl,-x), so that a profiler names the runtime's functions; only the link runs again.
+func keepSymbols() bool { return os.Getenv("PS4RECOMP_KEEP_SYMBOLS") == "1" }
 
 // debugCFlags are the compile flags of --debug: full debug info, and frame pointers kept for
 // profilers and crash backtraces.
