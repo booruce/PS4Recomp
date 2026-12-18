@@ -4,13 +4,21 @@
 // setBytes, useResource. The renderer's Metal 3 calls, moved here unchanged. Asynchronous
 // compute: a second MTLCommandQueue for the AsyncCompute target, whose command buffers are seqs of
 // the same numbering (CommitAsync); Metal tracks nothing between the two queues.
+//
+// Every call is a command (Cmd): the bookkeeping the renderer reads back (open command buffers,
+// encoders, fences) is done by the caller, and the Metal calls run either at once or, with
+// PS4_GNM_DEFER_METAL=1, on a replay thread that runs the commands in the order they were made
+// (the encoder thread then spends its time on the renderer's own work, the replay thread in the
+// driver). A deferred command holds the objects it names and a copy of its bytes.
 #ifndef PS4_GNM_BACKEND_METAL3_H
 #define PS4_GNM_BACKEND_METAL3_H
 
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,7 +38,7 @@ public:
     id<MTLCommandQueue> SideQueue() const override { return queue_; }
 
     void BeginCmd(GnmCmdTarget t, NSString* label, bool encoder_status) override;
-    bool CmdOpen(GnmCmdTarget t) const override { return t_[(int)t].cmd != nil; }
+    bool CmdOpen(GnmCmdTarget t) const override { return rec_t_[(int)t].cmd_open; }
     void UseTarget(GnmCmdTarget t) override {
         cur_ = t;
         NoteEncoderTarget(t);
@@ -41,7 +49,8 @@ public:
     void CommitAsync(uint64_t seq, GnmCompletionFn done, void* ctx) override;
     uint64_t CompletedSeq() const override;
     // The queue was made with kGnmMaxCommandBuffers: BeginCmd itself blocks while that many are
-    // uncompleted (Metal's own limit), so there is nothing to wait for here.
+    // uncompleted (Metal's own limit), so there is nothing to wait for here. Deferred, a commit
+    // waits for the replay thread instead (kMaxCommitsAhead).
     bool WaitForRoom(uint64_t, uint64_t, double) override { return true; }
     void QueueSignal(id<MTLSharedEvent> ev, uint64_t value) override;
     void QueueWait(id<MTLSharedEvent> ev, uint64_t value) override;
@@ -53,43 +62,23 @@ public:
     void SetEncoderLabel(NSString* label) override;
     void Barrier(uint32_t after, uint32_t before, uint8_t scope) override;
 
-    void SetRenderPipeline(id<MTLRenderPipelineState> p) override { [Cur().renc setRenderPipelineState:p]; }
-    void SetDepthStencil(id<MTLDepthStencilState> d) override { [Cur().renc setDepthStencilState:d]; }
+    void SetRenderPipeline(id<MTLRenderPipelineState> p) override;
+    void SetDepthStencil(id<MTLDepthStencilState> d) override;
     void SetFixed(const GnmFixedState& f, uint32_t changed) override;
-    void SetVisibilityResultMode(MTLVisibilityResultMode mode, uint64_t offset) override {
-        [Cur().renc setVisibilityResultMode:mode offset:offset];
-    }
-    void SetComputePipeline(id<MTLComputePipelineState> p) override { [Cur().cenc setComputePipelineState:p]; }
+    void SetVisibilityResultMode(MTLVisibilityResultMode mode, uint64_t offset) override;
+    void SetComputePipeline(id<MTLComputePipelineState> p) override;
 
     void Draw(const GnmDraw& d) override;
     void SetTessellationFactorBuffer(id<MTLBuffer> buf, uint64_t offset, uint64_t instance_stride) override;
     void DrawPatches(uint32_t num_control_points, uint32_t patch_start, uint32_t patch_count,
                      id<MTLBuffer> patch_index_buffer, uint64_t patch_index_buffer_offset,
                      uint32_t instance_count, uint32_t base_instance) override;
-    void Dispatch(MTLSize groups, MTLSize tpt) override {
-        BeforeCommand();
-        [Cur().cenc dispatchThreadgroups:groups threadsPerThreadgroup:tpt];
-    }
-    void DispatchThreads(MTLSize threads, MTLSize tpt) override {
-        BeforeCommand();
-        [Cur().cenc dispatchThreads:threads threadsPerThreadgroup:tpt];
-    }
-    void DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize tpt) override {
-        BeforeCommand();
-        [Cur().cenc dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:off threadsPerThreadgroup:tpt];
-    }
-    void CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer> dst, uint64_t dst_off, uint64_t n) override {
-        BeforeCommand();
-        [Cur().blit copyFromBuffer:src sourceOffset:src_off toBuffer:dst destinationOffset:dst_off size:n];
-    }
-    void FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint8_t value) override {
-        BeforeCommand();
-        [Cur().blit fillBuffer:dst range:NSMakeRange(off, n) value:value];
-    }
-    void CopyTexture(id<MTLTexture> src, id<MTLTexture> dst) override {
-        BeforeCommand();
-        [Cur().blit copyFromTexture:src toTexture:dst];
-    }
+    void Dispatch(MTLSize groups, MTLSize tpt) override;
+    void DispatchThreads(MTLSize threads, MTLSize tpt) override;
+    void DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize tpt) override;
+    void CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer> dst, uint64_t dst_off, uint64_t n) override;
+    void FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint8_t value) override;
+    void CopyTexture(id<MTLTexture> src, id<MTLTexture> dst) override;
     void CopyTextureSlices(id<MTLTexture> src, uint32_t src_slice, id<MTLTexture> dst,
                            uint32_t dst_level, uint32_t slices) override;
     void CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, uint32_t src_level, MTLOrigin src_origin, MTLSize size,
@@ -111,6 +100,78 @@ public:
     }
 
 private:
+    // ---- Commands ----
+    enum class Op : uint8_t {
+        BeginCmd, CommitUpload, Commit, QueueSignal, QueueWait, BeginRender, BeginCompute, BeginCopies,
+        EndEncoder, Label, Barrier, RenderPipeline, DepthStencil, Fixed, VisibilityMode, ComputePipeline, Draw,
+        TessFactors, Patches, Dispatch, DispatchThreads, DispatchIndirect, CopyBuffer, FillBuffer, CopyTexture,
+        CopyTextureSlices, CopyTextureRegion, CopyTextureToBuffer, CopyBufferToTexture, Buffer, BufferOffset,
+        Bytes, Texture, Sampler, Use, WaitFence,
+    };
+    struct Cmd {
+        Op op;
+        uint8_t target = 0; // GnmCmdTarget the command goes to
+        uint8_t stage = 0;  // GnmStage of a bind
+        uint8_t flag = 0;
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        uint64_t x = 0, y = 0, z = 0;
+        id o0 = nil, o1 = nil; // the objects the command names, held until it ran
+        MTLSize s0{}, s1{};
+        MTLOrigin g0{}, g1{};
+        uint32_t extra = 0; // index into the chunk's side data (passes, draws, fixed state)
+    };
+    // A render pass description with its objects held (GnmPassDesc only names them).
+    struct PassRec {
+        GnmPassDesc d;
+        id keep[20] = {};
+        id visibility = nil, label = nil;
+    };
+    struct DrawRec {
+        GnmDraw d;
+        id index = nil, indirect = nil;
+    };
+    struct FixedRec {
+        GnmFixedState f;
+        uint32_t changed = 0;
+    };
+    // Commands handed to the replay thread together, with their side data.
+    struct Chunk {
+        std::vector<Cmd> cmds;
+        std::vector<uint8_t> bytes;
+        std::vector<PassRec> passes;
+        std::vector<DrawRec> draws;
+        std::vector<FixedRec> fixed;
+        uint64_t commits = 0; // Commit and CommitAsync commands in it
+        void Clear() {
+            cmds.clear();
+            bytes.clear();
+            passes.clear();
+            draws.clear();
+            fixed.clear();
+            commits = 0;
+        }
+    };
+    Cmd& Push(Op op);                  // a command for the current target, in the chunk being recorded
+    void Submit();                     // runs the chunk being recorded (at once), or hands it over
+    void Exec(const Cmd& c, const Chunk& k);
+    void ReplayLoop();
+    void Drain();                      // deferred: until the replay thread ran everything handed over
+    void WaitCommitsAhead();           // deferred: until at most kMaxCommitsAhead commits wait for replay
+    static constexpr size_t kChunkCmds = 384;
+    static constexpr uint64_t kMaxCommitsAhead = 2;
+    bool defer_ = false;
+    std::unique_ptr<Chunk> rec_ = std::make_unique<Chunk>(); // being recorded (encoder thread)
+    std::mutex q_mu_;
+    std::condition_variable q_cv_, ran_cv_;
+    std::deque<std::unique_ptr<Chunk>> q_;    // handed over, not run yet
+    std::vector<std::unique_ptr<Chunk>> spare_; // run, for reuse
+    bool stop_ = false;
+    bool replaying_ = false;
+    uint64_t commits_handed_ = 0;              // encoder thread
+    std::atomic<uint64_t> commits_ran_{0};     // replay thread
+    std::thread replay_;
+
+    // ---- What the Metal calls run against (the replay thread's, or the caller's at once) ----
     // One command buffer being recorded and its open encoder. (Not named Target: the Target()
     // method would hide it.)
     struct TargetState {
@@ -118,12 +179,15 @@ private:
         id<MTLRenderCommandEncoder> renc = nil;
         id<MTLComputeCommandEncoder> cenc = nil;
         id<MTLBlitCommandEncoder> blit = nil;
-        uint64_t fence = 0;          // the open encoder's AccessFence id, 0: none
         std::shared_ptr<EncoderTimes::Cmd> times; // PS4_GNM_ENCODER_TIMES
+    };
+    // ---- The caller's bookkeeping (encoder thread) ----
+    struct RecTarget {
+        bool cmd_open = false;
+        uint64_t fence = 0;           // the open encoder's AccessFence id, 0: none
         std::vector<uint64_t> waited; // AccessFence ids the open encoder waited for
     };
-    TargetState& Cur() { return t_[(int)cur_]; }
-    const TargetState& Cur() const { return t_[(int)cur_]; }
+    RecTarget& Rec() { return rec_t_[(int)cur_]; }
     static void OpBuffer(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLBuffer> buf, uint64_t off);
     static void OpBufferOffset(GnmBackend* b, GnmStage st, uint32_t slot, uint64_t off);
     static void OpBytes(GnmBackend* b, GnmStage st, uint32_t slot, const void* p, size_t n);
@@ -136,6 +200,7 @@ private:
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> queue_ = nil, async_queue_ = nil;
     TargetState t_[3];
+    RecTarget rec_t_[3];
     GnmCmdTarget cur_ = GnmCmdTarget::Main;
     // committed seqs in seq order, with the queue they went to (0 main, 1 async)
     struct Inflight {
@@ -159,7 +224,7 @@ private:
         uint64_t n = 0;
     };
     std::shared_ptr<Finished> finished_ = std::make_shared<Finished>();
-    uint64_t main_commits_ = 0; // commits with a completion handler (both queues); encoder thread
+    uint64_t main_commits_ = 0; // commits with a completion handler (both queues); where Metal runs
     uint64_t main_cbs_ = 0;     // main command buffers committed; encoder thread
     std::atomic<uint64_t> commits_{0};
     // AccessFence (guest windows that alias, docs/gnm-ordering.md): the fences of
